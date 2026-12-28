@@ -136,8 +136,12 @@ jobs:
           shellcheck -S warning scripts/install-blood-axiom.sh
 
       - name: Check PowerShell installer syntax
+        shell: pwsh
         run: |
-          pwsh -Command '$errs = $null; [System.Management.Automation.Language.Parser]::ParseFile("scripts/install-blood-axiom.ps1", [ref]$null, [ref]$errs) | Out-Null; if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_ }; exit 1 }; Write-Host "PS1 syntax OK"'
+          $errs = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("scripts/install-blood-axiom.ps1", [ref]$null, [ref]$errs) | Out-Null
+          if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_ }; exit 1 }
+          Write-Host "PS1 syntax OK"
 
       - name: Lint GitHub Actions workflow with actionlint
         run: |
