@@ -412,3 +412,44 @@ fn caller(x: i64) -> i64 {
         assert msg.contains("SIS-BLOCKED")
     }
 }
+
+test "axiom: 12 regression checks (short-circuit && guard, literal I64_MIN, config_hash strip attack, verify consistency)" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        // 1. Short-circuit && guards division safety & parses literal -9223372036854775808
+        let sc_spec = parse_spec("""
+spec fn guarded_div_pos(a: i64, b: i64) -> i64
+    ensures { result == 0 || result == 1 }
+""")?
+        let sc_impl = parse_impl("""
+fn guarded_div_pos(a: i64, b: i64) -> i64 {
+    if b != 0 && !(a == -9223372036854775808 && b == -1) && a / b > 0 {
+        return 1
+    } else {
+        return 0
+    }
+}
+""")?
+        let sc_vir = lower_to_vir(sc_spec, sc_impl)?
+        assert verify_function(sc_vir[0].clone(), false)?.status == VerifyStatus.Verified
+
+        // 2. Stripping config_hash to "" in .sis.lock must be REJECTED
+        let _ = approve_spec_file(sc_spec, "sc.sis.lock", "owner")?
+        let raw_lock = std.sys.Fs.read_text("sc.sis.lock")?
+        let lock_obj = std.json.decode<SisLockFile>(raw_lock)?
+        let stripped = SisLockFile {
+            format_version: lock_obj.format_version,
+            config_hash: "",
+            functions: lock_obj.functions,
+        }
+        std.sys.write_text("sc.sis.lock", std.json.encode(stripped))?
+        assert !check_spec_approval(sc_spec, "sc.sis.lock")?.approved
+
+        // 3. `verify` must reject contradictory specs even when require_approval_lock is false
+        std.sys.write_text("nolock.json", "{\"require_approval_lock\":false,\"check_consistency\":true}\n")?
+        std.sys.write_text("contra.spec.ax", "spec fn bad(x: i64) -> i64 requires { x > 10 && x < 5 } ensures { result == 999 }\n")?
+        std.sys.write_text("contra.impl.ax", "fn bad(x: i64) -> i64 { return 0 }\n")?
+        let (vmsg, vcode) = exec_axiom_cli(["verify", "contra.spec.ax", "contra.impl.ax", "--config", "nolock.json"])
+        assert vcode == 1u8
+        assert vmsg.contains("SIS-CONSISTENCY")
+    }
+}

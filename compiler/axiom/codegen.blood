@@ -226,6 +226,11 @@ pub fn build_verified_native(
     let bin_bytes = try { std.sys.Fs.read(built_path)? } catch {
         std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Failed reading built binary '$path'" }
     }
+    if (try std.path.parent(out_path)) is .Ok(parent_dir) {
+        if parent_dir != "" && parent_dir != "." {
+            let _ = try std.sys.Fs.make_dir_all(parent_dir)
+        }
+    }
     try { std.sys.Fs.write(out_path, bin_bytes)? } catch {
         std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Failed writing output binary '$path'" }
     }

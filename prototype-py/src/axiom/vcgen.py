@@ -149,6 +149,42 @@ def expr_to_z3(
             return z3.Not(v)
         raise ValueError(f"Unknown unary op: {expr.op}")
     if isinstance(expr, BinaryOp):
+        # Short-circuit logical operators guard RHS safety VCs and call assumptions
+        if expr.op in ("&&", "||", "=>"):
+            l = expr_to_z3(
+                expr.left,
+                env,
+                check_overflow=check_overflow,
+                safety_vcs=safety_vcs,
+                assumptions=assumptions,
+                exec_state=exec_state,
+            )
+            guard = z3.Not(l) if expr.op == "||" else l
+            r_vcs: List[_SafetyObligation] = []
+            r_assums = list(assumptions) if assumptions is not None else None
+            pre_len = len(r_assums) if r_assums is not None else 0
+            r = expr_to_z3(
+                expr.right,
+                env,
+                check_overflow=check_overflow,
+                safety_vcs=r_vcs,
+                assumptions=r_assums,
+                exec_state=exec_state,
+            )
+            if assumptions is not None and r_assums is not None:
+                for a in r_assums[pre_len:]:
+                    assumptions.append(z3.Implies(guard, a))
+            if safety_vcs is not None:
+                for sv in r_vcs:
+                    safety_vcs.append(
+                        _SafetyObligation(sv.label, z3.Implies(guard, sv.goal), sv.assumptions_before)
+                    )
+            if expr.op == "&&":
+                return z3.And(l, r)
+            if expr.op == "||":
+                return z3.Or(l, r)
+            return z3.Implies(l, r)
+
         l = expr_to_z3(
             expr.left,
             env,
@@ -223,12 +259,15 @@ def expr_to_z3(
         )
         t_vcs: List[_SafetyObligation] = []
         e_vcs: List[_SafetyObligation] = []
+        t_assums = list(assumptions) if assumptions is not None else None
+        e_assums = list(assumptions) if assumptions is not None else None
+        base_len = len(assumptions) if assumptions is not None else 0
         t = expr_to_z3(
             expr.then_expr,
             env,
             check_overflow=check_overflow,
             safety_vcs=t_vcs,
-            assumptions=assumptions,
+            assumptions=t_assums,
             exec_state=exec_state,
         )
         e = expr_to_z3(
@@ -236,9 +275,14 @@ def expr_to_z3(
             env,
             check_overflow=check_overflow,
             safety_vcs=e_vcs,
-            assumptions=assumptions,
+            assumptions=e_assums,
             exec_state=exec_state,
         )
+        if assumptions is not None and t_assums is not None and e_assums is not None:
+            for a in t_assums[base_len:]:
+                assumptions.append(z3.Implies(c, a))
+            for a in e_assums[base_len:]:
+                assumptions.append(z3.Implies(z3.Not(c), a))
         if safety_vcs is not None:
             for sv in t_vcs:
                 safety_vcs.append(_SafetyObligation(sv.label, z3.Implies(c, sv.goal), sv.assumptions_before))

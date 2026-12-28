@@ -441,6 +441,29 @@ class TestAxiomAcceptanceCriteria(unittest.TestCase):
             VerifyStatus.REFUTED,
         )
 
+    # 13. Regression: short-circuit && guards division safety VCs
+    def test_13_short_circuit_guard_division(self) -> None:
+        spec = parse_spec(
+            """
+            spec fn guarded_div_pos(a: i64, b: i64) -> i64
+                ensures { result == 0 || result == 1 }
+            """
+        )
+        impl = parse_impl(
+            """
+            fn guarded_div_pos(a: i64, b: i64) -> i64 {
+                if b != 0 && !(a == i64::MIN && b == -1) && a / b > 0 {
+                    return 1;
+                } else {
+                    return 0;
+                }
+            }
+            """
+        )
+        all_specs = check_spec_file(spec)
+        vir = lower_to_vir(spec, impl)
+        self.assertEqual(verify_function(vir[0], all_specs).status, VerifyStatus.VERIFIED)
+
 
 if __name__ == "__main__":
     unittest.main()

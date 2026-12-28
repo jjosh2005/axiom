@@ -475,6 +475,10 @@ priv fn parse_unary(mut p: Parser) -> AxiomExpr fails { AxiomError } {
     let k = peek(p).kind
     if k == "MINUS" || k == "BANG" {
         let op = advance(mut p).value
+        if op == "-" && peek(p).kind == "INT" && peek(p).value == "9223372036854775808" {
+            let _ = advance(mut p)
+            return AxiomExpr.IntLit { value: AXIOM_I64_MIN }
+        }
         let operand = parse_unary(mut p)?
         if op == "-" {
             if operand is AxiomExpr.IntLit { value } {

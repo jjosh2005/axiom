@@ -123,6 +123,34 @@ pub fn expr_to_smt_ctx(
             "(not $v)"
         }
         AxiomExpr.Binary { op, left, right } => {
+            // Short-circuit logical operators guard RHS safety VCs and call assumptions!
+            if op == "&&" || op == "||" || op == "=>" {
+                let l = expr_to_smt_ctx(left, env, check_overflow, mut safety, mut call_ctx)
+                let guard = if op == "||" { "(not $l)" } else { l.clone() }
+                let pre_decls_len = call_ctx.call_decls.len()
+                let pre_assums_len = call_ctx.call_assums.len()
+                let r_ctx = call_ctx.clone()
+                let r_safety: Vec<SafetyVc> = []
+                let r = expr_to_smt_ctx(right, env, check_overflow, mut r_safety, mut r_ctx)
+                call_ctx.counter = r_ctx.counter
+                for i in pre_decls_len..r_ctx.call_decls.len() {
+                    call_ctx.call_decls.push(r_ctx.call_decls[i].clone())
+                }
+                for i in pre_assums_len..r_ctx.call_assums.len() {
+                    call_ctx.call_assums.push("(=> $guard ${r_ctx.call_assums[i]})")
+                }
+                for sv in r_safety {
+                    safety.push(SafetyVc {
+                        label: sv.label.clone(),
+                        goal: "(=> $guard ${sv.goal})",
+                        decls_before: sv.decls_before.clone(),
+                        assums_before: sv.assums_before.clone(),
+                    })
+                }
+                if op == "&&" { return "(and $l $r)" }
+                if op == "||" { return "(or $l $r)" }
+                return "(=> $l $r)"
+            }
             let l = expr_to_smt_ctx(left, env, check_overflow, mut safety, mut call_ctx)
             let r = expr_to_smt_ctx(right, env, check_overflow, mut safety, mut call_ctx)
             if op == "+" {
@@ -202,27 +230,46 @@ pub fn expr_to_smt_ctx(
         }
         AxiomExpr.IfExpr { cond, then_expr, else_expr } => {
             let c = expr_to_smt_ctx(cond, env, check_overflow, mut safety, mut call_ctx)
+            let base_decls_len = call_ctx.call_decls.len()
+            let base_assums_len = call_ctx.call_assums.len()
+
+            let t_ctx = call_ctx.clone()
             let t_safety: Vec<SafetyVc> = []
+            let t = expr_to_smt_ctx(then_expr, env, check_overflow, mut t_safety, mut t_ctx)
+
+            let e_ctx = call_ctx.clone()
+            e_ctx.counter = t_ctx.counter
             let e_safety: Vec<SafetyVc> = []
-            let t = expr_to_smt_ctx(then_expr, env, check_overflow, mut t_safety, mut call_ctx)
-            let e = expr_to_smt_ctx(else_expr, env, check_overflow, mut e_safety, mut call_ctx)
-            if check_overflow {
-                for sv in t_safety {
-                    safety.push(SafetyVc {
-                        label: sv.label.clone(),
-                        goal: "(=> $c ${sv.goal})",
-                        decls_before: sv.decls_before.clone(),
-                        assums_before: sv.assums_before.clone(),
-                    })
-                }
-                for sv in e_safety {
-                    safety.push(SafetyVc {
-                        label: sv.label.clone(),
-                        goal: "(=> (not $c) ${sv.goal})",
-                        decls_before: sv.decls_before.clone(),
-                        assums_before: sv.assums_before.clone(),
-                    })
-                }
+            let e = expr_to_smt_ctx(else_expr, env, check_overflow, mut e_safety, mut e_ctx)
+
+            call_ctx.counter = e_ctx.counter
+            for i in base_decls_len..t_ctx.call_decls.len() {
+                call_ctx.call_decls.push(t_ctx.call_decls[i].clone())
+            }
+            for i in base_decls_len..e_ctx.call_decls.len() {
+                call_ctx.call_decls.push(e_ctx.call_decls[i].clone())
+            }
+            for i in base_assums_len..t_ctx.call_assums.len() {
+                call_ctx.call_assums.push("(=> $c ${t_ctx.call_assums[i]})")
+            }
+            for i in base_assums_len..e_ctx.call_assums.len() {
+                call_ctx.call_assums.push("(=> (not $c) ${e_ctx.call_assums[i]})")
+            }
+            for sv in t_safety {
+                safety.push(SafetyVc {
+                    label: sv.label.clone(),
+                    goal: "(=> $c ${sv.goal})",
+                    decls_before: sv.decls_before.clone(),
+                    assums_before: sv.assums_before.clone(),
+                })
+            }
+            for sv in e_safety {
+                safety.push(SafetyVc {
+                    label: sv.label.clone(),
+                    goal: "(=> (not $c) ${sv.goal})",
+                    decls_before: sv.decls_before.clone(),
+                    assums_before: sv.assums_before.clone(),
+                })
             }
             "(ite $c $t $e)"
         }

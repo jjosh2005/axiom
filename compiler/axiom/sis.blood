@@ -258,7 +258,7 @@ pub fn check_spec_approval_with_config(
     let errors: Vec<str> = []
 
     let cur_cfg_hash = config_hash(cfg)
-    if lock.config_hash != "" && lock.config_hash != cur_cfg_hash {
+    if lock.config_hash != cur_cfg_hash {
         errors.push("Config hash mismatch between axiom.json and lockfile (re-approval required).")
     }
 
@@ -407,6 +407,7 @@ pub fn check_refinement(
 ) -> RefinementResult needs { std.sys.Env, std.sys.Process } fails { AxiomError } {
     let reasons: Vec<str> = []
     let ce: str = ""
+    let has_refuted = false
 
     if old_spec.params.len() != new_spec.params.len() {
         return RefinementResult {
@@ -440,6 +441,7 @@ pub fn check_refinement(
     for e in old_spec.effects { let _ = old_effs.insert(e.clone()) }
     for e in new_spec.effects {
         if !old_effs.contains(e) {
+            has_refuted = true
             reasons.push("Effect set expanded: added '$e'")
         }
     }
@@ -458,6 +460,7 @@ pub fn check_refinement(
     for m in new_spec.modifies {
         if new_pos.lookup(m) is Option.Some(idx) {
             if !old_mod.contains(idx) {
+                has_refuted = true
                 reasons.push("Modifies frame expanded.")
             }
         }
@@ -490,6 +493,7 @@ pub fn check_refinement(
     pre_assums.push(p_old.clone())
     let pre_check = check_validity_smt(decls.clone(), pre_assums, p_new, "precondition_weakening", force_unknown)?
     if pre_check.status == VerifyStatus.Refuted {
+        has_refuted = true
         reasons.push("Precondition strengthened: proposed spec rejects previously valid inputs.")
         ce = pre_check.counterexample.clone()
     } else if pre_check.status == VerifyStatus.Unknown {
@@ -517,6 +521,7 @@ pub fn check_refinement(
     post_assums.push(q_new)
     let post_check = check_validity_smt(post_decls, post_assums, q_old, "postcondition_strengthening", force_unknown)?
     if post_check.status == VerifyStatus.Refuted {
+        has_refuted = true
         reasons.push("Postcondition weakened: proposed spec permits outputs forbidden by approved spec.")
         if ce == "" { ce = post_check.counterexample.clone() }
     } else if post_check.status == VerifyStatus.Unknown {
@@ -531,11 +536,7 @@ pub fn check_refinement(
         }
     }
 
-    let final_status = if (pre_check.status == VerifyStatus.Unknown || post_check.status == VerifyStatus.Unknown) && ce == "" && reasons.len() <= 2 {
-        VerifyStatus.Unknown
-    } else {
-        VerifyStatus.Refuted
-    }
+    let final_status = if has_refuted { VerifyStatus.Refuted } else { VerifyStatus.Unknown }
 
     RefinementResult {
         name: old_spec.name.clone(),
@@ -688,9 +689,9 @@ pub fn validate_proof_artifact_with_config(
         errors.push("Proof artifact integrity hash mismatch (artifact tampered or corrupted).")
     }
 
-    // Config hash check: changing axiom.json invalidates previously issued proofs!
+    // Config hash check: changing or stripping config_hash invalidates proofs!
     let cur_cfg_hash = config_hash(cfg)
-    if manifest.body.config_hash != "" && manifest.body.config_hash != cur_cfg_hash {
+    if manifest.body.config_hash != cur_cfg_hash {
         errors.push("Proof invalidated: axiom.json config hash has changed since proof was generated.")
     }
 
@@ -705,6 +706,9 @@ pub fn validate_proof_artifact_with_config(
     let by_name: Map<str, ProofFnEntry> = Map.new<str, ProofFnEntry>()
     for entry in manifest.body.functions { by_name.insert(entry.name.clone(), entry.clone()) }
 
+    if impl_file.functions.len() == 0 {
+        errors.push("Implementation file contains no functions to validate.")
+    }
     for fn_impl in impl_file.functions {
         match by_name.lookup(fn_impl.name) {
             Option.None => errors.push("Function '${fn_impl.name}' missing from proof artifact.")
@@ -832,6 +836,14 @@ pub fn exec_axiom_cli(args: Vec<str>) -> (str, u8) needs { std.sys.Env, std.sys.
                 }
             }
             let all_specs = check_spec_file(spec_file)?
+            if cfg.check_consistency {
+                for fn_spec in spec_file.functions {
+                    let c = check_spec_consistency_timeout(fn_spec, cfg.solver_timeout_ms, false)?
+                    if c.status != ConsistencyStatus.Consistent {
+                        return ("[SIS-CONSISTENCY] ${fn_spec.name}: ${c.reason}\n", 1u8)
+                    }
+                }
+            }
             let vir_fns = lower_to_vir(spec_file, impl_file)?
             let stdlib_assums = collect_stdlib_assumptions(vir_fns, cfg)?
             let results: Vec<FunctionVerifyResult> = []

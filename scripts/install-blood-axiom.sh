@@ -25,6 +25,9 @@ echo "==> 3. Applying Blood CLI driver patch (blood axiom)"
 )
 
 echo "==> 4. Checking Blood compiler toolchain"
+if [ -x "$HOME/.blood/bin/blood" ]; then
+  export PATH="$HOME/.blood/bin:$PATH"
+fi
 if ! command -v blood >/dev/null 2>&1; then
   echo "    Installing Blood toolchain via official installer..."
   curl -fsSL https://blood-lang.org/install.sh | sh
