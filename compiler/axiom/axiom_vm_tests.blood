@@ -85,7 +85,7 @@ fn safe_div(a: i64, b: i64) -> i64 {
         AxiomStmt.Return { value } => expr_to_smt(value, env, true, mut safety)
         _ => ""
     }
-    assert ret_expr == "(div a b)"
+    assert ret_expr == smt_trunc_div("a", "b")
     assert safety.len() == 2
     assert safety[0].label == "div_by_zero"
     assert safety[1].label == "div_overflow"

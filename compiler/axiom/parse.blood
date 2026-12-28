@@ -478,7 +478,9 @@ priv fn parse_unary(mut p: Parser) -> AxiomExpr fails { AxiomError } {
         let operand = parse_unary(mut p)?
         if op == "-" {
             if operand is AxiomExpr.IntLit { value } {
-                return AxiomExpr.IntLit { value: -value }
+                if value != AXIOM_I64_MIN {
+                    return AxiomExpr.IntLit { value: -value }
+                }
             }
         }
         return AxiomExpr.Unary { op, operand }

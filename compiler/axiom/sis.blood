@@ -302,9 +302,10 @@ pub struct ConsistencyResult {
     pub reason: str = ""
 }
 
-/// Checks precondition satisfiability and postcondition non-contradiction.
-pub fn check_spec_consistency(
+/// Checks precondition satisfiability (`exists x. P(x)`) and joint satisfiability (`exists x, r. P(x) && Q(x, r)`).
+pub fn check_spec_consistency_timeout(
     fn_spec: FnSpec,
+    timeout_ms: u64,
     force_unknown: bool,
 ) -> ConsistencyResult needs { std.sys.Env, std.sys.Process } fails { AxiomError } {
     let decls: Vec<(str, str)> = []
@@ -322,7 +323,7 @@ pub fn check_spec_consistency(
         pre_constraints.push(expr_to_smt(r, param_env, false, mut dummy))
     }
 
-    let pre_sat = check_sat_smt(decls.clone(), pre_constraints.clone(), force_unknown)?
+    let pre_sat = check_sat_smt_timeout(decls.clone(), pre_constraints.clone(), timeout_ms, force_unknown)?
     if pre_sat == "unsat" {
         return ConsistencyResult {
             name: fn_spec.name.clone(),
@@ -350,7 +351,7 @@ pub fn check_spec_consistency(
         post_constraints.push(expr_to_smt(e, ens_env, false, mut dummy))
     }
 
-    let post_sat = check_sat_smt(post_decls, post_constraints, force_unknown)?
+    let post_sat = check_sat_smt_timeout(post_decls, post_constraints, timeout_ms, force_unknown)?
     if post_sat == "unsat" {
         return ConsistencyResult {
             name: fn_spec.name.clone(),
@@ -367,6 +368,14 @@ pub fn check_spec_consistency(
     }
 
     ConsistencyResult { name: fn_spec.name.clone(), status: ConsistencyStatus.Consistent }
+}
+
+/// Checks precondition satisfiability and postcondition non-contradiction (5000ms default timeout).
+pub fn check_spec_consistency(
+    fn_spec: FnSpec,
+    force_unknown: bool,
+) -> ConsistencyResult needs { std.sys.Env, std.sys.Process } fails { AxiomError } {
+    check_spec_consistency_timeout(fn_spec, 5000u64, force_unknown)?
 }
 
 // --- Formal Refinement Checking (S' <= S) ---
@@ -781,7 +790,7 @@ pub fn exec_axiom_cli(args: Vec<str>) -> (str, u8) needs { std.sys.Env, std.sys.
             let _ = check_spec_file(spec_file)?
             if cfg.check_consistency {
                 for fn_spec in spec_file.functions {
-                    let c = check_spec_consistency(fn_spec, false)?
+                    let c = check_spec_consistency_timeout(fn_spec, cfg.solver_timeout_ms, false)?
                     if c.status != ConsistencyStatus.Consistent {
                         return ("[REJECT] ${fn_spec.name}: consistency check failed — ${c.reason}\n", 1u8)
                     }
@@ -811,13 +820,15 @@ pub fn exec_axiom_cli(args: Vec<str>) -> (str, u8) needs { std.sys.Env, std.sys.
             check_config_effects(cfg, spec_file)?
 
             if cfg.require_approval_lock {
-                if flag_value(args, "--lock") is Option.Some(lock_path) {
-                    let ap = check_spec_approval_with_config(spec_file, lock_path, cfg)?
-                    if !ap.approved {
-                        let msg: str = ""
-                        for e in ap.errors { msg.push("[SIS-BLOCKED] $e\n") }
-                        return (msg, 1u8)
-                    }
+                let lock_path = match flag_value(args, "--lock") {
+                    Option.Some(lp) => lp
+                    Option.None => return ("[SIS-BLOCKED] require_approval_lock is enabled in axiom.json; pass --lock FILE.\n", 1u8)
+                }
+                let ap = check_spec_approval_with_config(spec_file, lock_path, cfg)?
+                if !ap.approved {
+                    let msg: str = ""
+                    for e in ap.errors { msg.push("[SIS-BLOCKED] $e\n") }
+                    return (msg, 1u8)
                 }
             }
             let all_specs = check_spec_file(spec_file)?
@@ -867,14 +878,16 @@ pub fn exec_axiom_cli(args: Vec<str>) -> (str, u8) needs { std.sys.Env, std.sys.
 
             // 1. Fail-closed SIS approval gate (including config_hash match)
             if cfg.require_approval_lock {
-                if flag_value(args, "--lock") is Option.Some(lock_path) {
-                    let ap = check_spec_approval_with_config(spec_file, lock_path, cfg)?
-                    if !ap.approved {
-                        let msg: str = ""
-                        for e in ap.errors { msg.push("[SIS-BLOCKED] $e\n") }
-                        msg.push("[BUILD ABORTED] specification or config is not approved.\n")
-                        return (msg, 1u8)
-                    }
+                let lock_path = match flag_value(args, "--lock") {
+                    Option.Some(lp) => lp
+                    Option.None => return ("[SIS-BLOCKED] require_approval_lock is enabled in axiom.json; pass --lock FILE.\n[BUILD ABORTED] specification or config is not approved.\n", 1u8)
+                }
+                let ap = check_spec_approval_with_config(spec_file, lock_path, cfg)?
+                if !ap.approved {
+                    let msg: str = ""
+                    for e in ap.errors { msg.push("[SIS-BLOCKED] $e\n") }
+                    msg.push("[BUILD ABORTED] specification or config is not approved.\n")
+                    return (msg, 1u8)
                 }
             }
 
@@ -882,7 +895,7 @@ pub fn exec_axiom_cli(args: Vec<str>) -> (str, u8) needs { std.sys.Env, std.sys.
             let all_specs = check_spec_file(spec_file)?
             if cfg.check_consistency {
                 for fn_spec in spec_file.functions {
-                    let c = check_spec_consistency(fn_spec, false)?
+                    let c = check_spec_consistency_timeout(fn_spec, cfg.solver_timeout_ms, false)?
                     if c.status != ConsistencyStatus.Consistent {
                         return ("[SIS-CONSISTENCY] ${fn_spec.name}: ${c.reason}\n[BUILD ABORTED] contradictory or unconfirmed specification.\n", 1u8)
                     }

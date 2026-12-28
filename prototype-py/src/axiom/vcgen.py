@@ -93,12 +93,33 @@ class _SymExecState:
         return _make_var(f"__call_{callee}_{self._call_counter}", ret_type)
 
 
+def trunc_div(a: z3.ArithRef, b: z3.ArithRef) -> z3.ArithRef:
+    """Truncating-toward-zero integer division matching hardware IDIV / Blood `/`."""
+    return z3.If(
+        a >= 0,
+        z3.If(b >= 0, a / b, -(a / (-b))),
+        z3.If(b >= 0, -((-a) / b), (-a) / (-b)),
+    )
+
+
+def trunc_mod(a: z3.ArithRef, b: z3.ArithRef) -> z3.ArithRef:
+    """Truncating-toward-zero integer remainder matching hardware IDIV / Blood `%`."""
+    return a - trunc_div(a, b) * b
+
+
+@dataclass(frozen=True)
+class _SafetyObligation:
+    label: str
+    goal: z3.BoolRef
+    assumptions_before: Tuple[z3.BoolRef, ...] = ()
+
+
 def expr_to_z3(
     expr: Expr,
     env: Dict[str, z3.ExprRef],
     *,
     check_overflow: bool = False,
-    safety_vcs: Optional[List[Tuple[str, z3.BoolRef]]] = None,
+    safety_vcs: Optional[List[_SafetyObligation]] = None,
     assumptions: Optional[List[z3.BoolRef]] = None,
     exec_state: Optional[_SymExecState] = None,
 ) -> z3.ExprRef:
@@ -121,7 +142,8 @@ def expr_to_z3(
         if expr.op == "-":
             res = -v
             if check_overflow and safety_vcs is not None:
-                safety_vcs.append(("negation_overflow", i64_bounds(res)))
+                snap = tuple(assumptions) if assumptions else ()
+                safety_vcs.append(_SafetyObligation("negation_overflow", i64_bounds(res), snap))
             return res
         if expr.op == "!":
             return z3.Not(v)
@@ -144,32 +166,33 @@ def expr_to_z3(
             exec_state=exec_state,
         )
         op = expr.op
+        snap = tuple(assumptions) if assumptions else ()
         if op == "+":
             res = l + r
             if check_overflow and safety_vcs is not None:
-                safety_vcs.append(("add_overflow", i64_bounds(res)))
+                safety_vcs.append(_SafetyObligation("add_overflow", i64_bounds(res), snap))
             return res
         if op == "-":
             res = l - r
             if check_overflow and safety_vcs is not None:
-                safety_vcs.append(("sub_overflow", i64_bounds(res)))
+                safety_vcs.append(_SafetyObligation("sub_overflow", i64_bounds(res), snap))
             return res
         if op == "*":
             res = l * r
             if check_overflow and safety_vcs is not None:
-                safety_vcs.append(("mul_overflow", i64_bounds(res)))
+                safety_vcs.append(_SafetyObligation("mul_overflow", i64_bounds(res), snap))
             return res
         if op == "/":
             if check_overflow and safety_vcs is not None:
-                safety_vcs.append(("div_by_zero", r != 0))
+                safety_vcs.append(_SafetyObligation("div_by_zero", r != 0, snap))
                 safety_vcs.append(
-                    ("div_overflow", z3.Not(z3.And(l == I64_MIN, r == -1)))
+                    _SafetyObligation("div_overflow", z3.Not(z3.And(l == I64_MIN, r == -1)), snap)
                 )
-            return l / r
+            return trunc_div(l, r)
         if op == "%":
             if check_overflow and safety_vcs is not None:
-                safety_vcs.append(("mod_by_zero", r != 0))
-            return l % r
+                safety_vcs.append(_SafetyObligation("mod_by_zero", r != 0, snap))
+            return trunc_mod(l, r)
         if op == "==":
             return l == r
         if op == "!=":
@@ -198,8 +221,8 @@ def expr_to_z3(
             assumptions=assumptions,
             exec_state=exec_state,
         )
-        t_vcs: List[Tuple[str, z3.BoolRef]] = []
-        e_vcs: List[Tuple[str, z3.BoolRef]] = []
+        t_vcs: List[_SafetyObligation] = []
+        e_vcs: List[_SafetyObligation] = []
         t = expr_to_z3(
             expr.then_expr,
             env,
@@ -217,10 +240,10 @@ def expr_to_z3(
             exec_state=exec_state,
         )
         if safety_vcs is not None:
-            for lbl, vc in t_vcs:
-                safety_vcs.append((lbl, z3.Implies(c, vc)))
-            for lbl, vc in e_vcs:
-                safety_vcs.append((lbl, z3.Implies(z3.Not(c), vc)))
+            for sv in t_vcs:
+                safety_vcs.append(_SafetyObligation(sv.label, z3.Implies(c, sv.goal), sv.assumptions_before))
+            for sv in e_vcs:
+                safety_vcs.append(_SafetyObligation(sv.label, z3.Implies(z3.Not(c), sv.goal), sv.assumptions_before))
         return z3.If(c, t, e)
     if isinstance(expr, CallExpr):
         if exec_state is None or expr.callee not in exec_state.all_specs:
@@ -238,11 +261,12 @@ def expr_to_z3(
             for arg in expr.args
         ]
         callee_env = {p.name: v for p, v in zip(callee_spec.params, arg_vals)}
-        # Caller must establish callee's preconditions
+        # Caller must establish callee's preconditions (using only assumptions prior to this call)
         if safety_vcs is not None:
+            snap = tuple(assumptions) if assumptions else ()
             for idx, req in enumerate(callee_spec.requires):
                 safety_vcs.append(
-                    (f"call_{callee_spec.name}_pre_{idx}", expr_to_z3(req, callee_env))
+                    _SafetyObligation(f"call_{callee_spec.name}_pre_{idx}", expr_to_z3(req, callee_env), snap)
                 )
         res_var = exec_state.fresh_call_var(callee_spec.name, callee_spec.ret_type)
         callee_env["result"] = res_var
@@ -260,7 +284,7 @@ def expr_to_z3(
 class _ExecPath:
     path_conds: List[z3.BoolRef]
     assumptions: List[z3.BoolRef]
-    safety_vcs: List[Tuple[str, z3.BoolRef]]
+    safety_vcs: List[_SafetyObligation]
     return_val: Optional[z3.ExprRef]
 
 
@@ -269,7 +293,7 @@ def _exec_stmts(
     env: Dict[str, z3.ExprRef],
     path_conds: List[z3.BoolRef],
     assumptions: List[z3.BoolRef],
-    safety_vcs: List[Tuple[str, z3.BoolRef]],
+    safety_vcs: List[_SafetyObligation],
     exec_state: _SymExecState,
 ) -> List[_ExecPath]:
     if not stmts:
@@ -442,13 +466,15 @@ def verify_function(
         path_assumptions = base_assumptions + spec_pre_exprs + path.path_conds + path.assumptions
 
         # 2a. Safety VCs (overflow, div-by-zero, callee preconditions)
-        for s_lbl, s_goal in path.safety_vcs:
+        # Use ONLY assumptions established prior to each safety VC!
+        for sv in path.safety_vcs:
+            sv_assumptions = base_assumptions + spec_pre_exprs + path.path_conds + list(sv.assumptions_before)
             obligations.append(
                 check_validity(
-                    path_assumptions,
-                    s_goal,
+                    sv_assumptions,
+                    sv.goal,
                     param_vars,
-                    f"path{p_idx}_{s_lbl}",
+                    f"path{p_idx}_{sv.label}",
                     timeout_ms=timeout_ms,
                     force_unknown=force_unknown,
                 )

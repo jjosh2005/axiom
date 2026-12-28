@@ -450,7 +450,7 @@ class Parser:
         tok = self.match("MINUS", "BANG")
         if tok:
             operand = self.parse_unary()
-            if tok.value == "-" and isinstance(operand, IntLit):
+            if tok.value == "-" and isinstance(operand, IntLit) and operand.value != I64_MIN:
                 return IntLit(-operand.value)
             return UnaryOp(tok.value, operand)
         return self.parse_primary()

@@ -345,3 +345,70 @@ fn net_probe(p: i64) -> i64
         assert !validate_proof_artifact_with_config(spec, impl_f, "net.sis.lock", "net.proof.json", cfg_relaxed)?.valid
     }
 }
+
+test "axiom: 11 regression checks (truncating div/mod, -i64::MIN overflow, temporal VC soundness, fail-closed lock)" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        // 1. Truncating negative division & remainder (-7 / 2 == -3, -7 % 2 == -1)
+        let div_spec_ok = parse_spec("""
+spec fn neg_div() -> i64
+    ensures { result == -3 }
+spec fn neg_mod() -> i64
+    ensures { result == -1 }
+""")?
+        let div_impl = parse_impl("""
+fn neg_div() -> i64 { return -7 / 2 }
+fn neg_mod() -> i64 { return -7 % 2 }
+""")?
+        let vir_ok = lower_to_vir(div_spec_ok, div_impl)?
+        assert verify_function(vir_ok[0].clone(), false)?.status == VerifyStatus.Verified
+        assert verify_function(vir_ok[1].clone(), false)?.status == VerifyStatus.Verified
+
+        // Euclidean -4 must be REFUTED (hardware truncates toward zero)
+        let div_spec_euclid = parse_spec("""
+spec fn neg_div() -> i64
+    ensures { result == -4 }
+""")?
+        let div_impl_one = parse_impl("""
+fn neg_div() -> i64 { return -7 / 2 }
+""")?
+        let vir_bad = lower_to_vir(div_spec_euclid, div_impl_one)?
+        assert verify_function(vir_bad[0].clone(), false)?.status == VerifyStatus.Refuted
+
+        // 2. -i64::MIN must parse without trapping and be REFUTED by negation_overflow
+        let neg_min_spec = parse_spec("""
+spec fn bad_neg() -> i64
+    ensures { result >= 0 }
+""")?
+        let neg_min_impl = parse_impl("""
+fn bad_neg() -> i64 { return -i64::MIN }
+""")?
+        let vir_min = lower_to_vir(neg_min_spec, neg_min_impl)?
+        assert verify_function(vir_min[0].clone(), false)?.status == VerifyStatus.Refuted
+
+        // 3. Temporal VC soundness: earlier `10 / x` cannot rely on later call's postcondition
+        let temp_spec = parse_spec("""
+spec fn assert_nz(x: i64) -> i64
+    ensures { x != 0 && result == 0 }
+spec fn caller(x: i64) -> i64
+    ensures { result >= i64::MIN }
+""")?
+        let temp_impl = parse_impl("""
+fn assert_nz(x: i64) -> i64 { return 0 }
+fn caller(x: i64) -> i64 {
+    let q: i64 = 10 / x
+    let _k: i64 = assert_nz(x)
+    return q
+}
+""")?
+        let temp_all = check_spec_file(temp_spec)?
+        let temp_vir = lower_to_vir(temp_spec, temp_impl)?
+        assert verify_function_with_specs(temp_vir[1].clone(), temp_all, false)?.status == VerifyStatus.Refuted
+
+        // 4. Fail-closed require_approval_lock: omitting --lock must block verify
+        std.sys.write_text("s.spec.ax", "spec fn f(x: i64) -> i64 ensures { result == x }\n")?
+        std.sys.write_text("s.impl.ax", "fn f(x: i64) -> i64 { return x }\n")?
+        let (msg, code) = exec_axiom_cli(["verify", "s.spec.ax", "s.impl.ax"])
+        assert code == 1u8
+        assert msg.contains("SIS-BLOCKED")
+    }
+}

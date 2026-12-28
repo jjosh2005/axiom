@@ -408,6 +408,39 @@ class TestAxiomAcceptanceCriteria(unittest.TestCase):
         val = validate_proof_artifact(spec, impl, lock_path, proof_path)
         self.assertFalse(val.valid)
 
+    # 12. Regression: truncating negative div/mod and -i64::MIN overflow
+    def test_12_truncating_div_mod_and_neg_min_overflow(self) -> None:
+        spec_ok = parse_spec(
+            """
+            spec fn neg_div() -> i64 ensures { result == -3 }
+            spec fn neg_mod() -> i64 ensures { result == -1 }
+            """
+        )
+        impl_ok = parse_impl(
+            """
+            fn neg_div() -> i64 { return -7 / 2; }
+            fn neg_mod() -> i64 { return -7 % 2; }
+            """
+        )
+        all_specs = check_spec_file(spec_ok)
+        vir = lower_to_vir(spec_ok, impl_ok)
+        self.assertEqual(verify_function(vir[0], all_specs).status, VerifyStatus.VERIFIED)
+        self.assertEqual(verify_function(vir[1], all_specs).status, VerifyStatus.VERIFIED)
+
+        spec_euclid = parse_spec("spec fn neg_div() -> i64 ensures { result == -4 }")
+        impl_one = parse_impl("fn neg_div() -> i64 { return -7 / 2; }")
+        self.assertEqual(
+            verify_function(lower_to_vir(spec_euclid, impl_one)[0], check_spec_file(spec_euclid)).status,
+            VerifyStatus.REFUTED,
+        )
+
+        spec_min = parse_spec("spec fn bad_neg() -> i64 ensures { result >= 0 }")
+        impl_min = parse_impl("fn bad_neg() -> i64 { return -i64::MIN; }")
+        self.assertEqual(
+            verify_function(lower_to_vir(spec_min, impl_min)[0], check_spec_file(spec_min)).status,
+            VerifyStatus.REFUTED,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

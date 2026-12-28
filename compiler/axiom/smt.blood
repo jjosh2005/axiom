@@ -67,6 +67,19 @@ pub fn smt_sort(type_name: str) -> str {
 pub struct SafetyVc {
     pub label: str
     pub goal: str
+    pub decls_before: Vec<(str, str)> = []
+    pub assums_before: Vec<str> = []
+}
+
+/// Exact truncating-toward-zero integer division in SMT-LIB2 (matches Blood & x86-64 IDIV).
+pub fn smt_trunc_div(l: str, r: str) -> str {
+    "(ite (>= $l 0) (ite (>= $r 0) (div $l $r) (- (div $l (- $r)))) (ite (>= $r 0) (- (div (- $l) $r)) (div (- $l) (- $r))))"
+}
+
+/// Exact truncating-toward-zero integer remainder in SMT-LIB2 (matches Blood & x86-64 IDIV).
+pub fn smt_trunc_mod(l: str, r: str) -> str {
+    let q = smt_trunc_div(l, r)
+    "(- $l (* $q $r))"
 }
 
 /// Tracks fresh symbolic call variables and callee postcondition assumptions during symbolic execution.
@@ -98,7 +111,12 @@ pub fn expr_to_smt_ctx(
             if op == "-" {
                 let res = "(- $v)"
                 if check_overflow {
-                    safety.push(SafetyVc { label: "negation_overflow", goal: smt_i64_bounds(res) })
+                    safety.push(SafetyVc {
+                        label: "negation_overflow",
+                        goal: smt_i64_bounds(res),
+                        decls_before: call_ctx.call_decls.clone(),
+                        assums_before: call_ctx.call_assums.clone(),
+                    })
                 }
                 return res
             }
@@ -110,39 +128,66 @@ pub fn expr_to_smt_ctx(
             if op == "+" {
                 let res = "(+ $l $r)"
                 if check_overflow {
-                    safety.push(SafetyVc { label: "add_overflow", goal: smt_i64_bounds(res) })
+                    safety.push(SafetyVc {
+                        label: "add_overflow",
+                        goal: smt_i64_bounds(res),
+                        decls_before: call_ctx.call_decls.clone(),
+                        assums_before: call_ctx.call_assums.clone(),
+                    })
                 }
                 return res
             }
             if op == "-" {
                 let res = "(- $l $r)"
                 if check_overflow {
-                    safety.push(SafetyVc { label: "sub_overflow", goal: smt_i64_bounds(res) })
+                    safety.push(SafetyVc {
+                        label: "sub_overflow",
+                        goal: smt_i64_bounds(res),
+                        decls_before: call_ctx.call_decls.clone(),
+                        assums_before: call_ctx.call_assums.clone(),
+                    })
                 }
                 return res
             }
             if op == "*" {
                 let res = "(* $l $r)"
                 if check_overflow {
-                    safety.push(SafetyVc { label: "mul_overflow", goal: smt_i64_bounds(res) })
+                    safety.push(SafetyVc {
+                        label: "mul_overflow",
+                        goal: smt_i64_bounds(res),
+                        decls_before: call_ctx.call_decls.clone(),
+                        assums_before: call_ctx.call_assums.clone(),
+                    })
                 }
                 return res
             }
             if op == "/" {
                 if check_overflow {
-                    safety.push(SafetyVc { label: "div_by_zero", goal: "(not (= $r 0))" })
+                    safety.push(SafetyVc {
+                        label: "div_by_zero",
+                        goal: "(not (= $r 0))",
+                        decls_before: call_ctx.call_decls.clone(),
+                        assums_before: call_ctx.call_assums.clone(),
+                    })
                     safety.push(SafetyVc {
                         label: "div_overflow",
                         goal: "(not (and (= $l ${smt_i64_min()}) (= $r (- 1))))",
+                        decls_before: call_ctx.call_decls.clone(),
+                        assums_before: call_ctx.call_assums.clone(),
                     })
                 }
-                return "(div $l $r)"
+                return smt_trunc_div(l, r)
             }
             if op == "%" {
                 if check_overflow {
-                    safety.push(SafetyVc { label: "mod_by_zero", goal: "(not (= $r 0))" })
+                    safety.push(SafetyVc {
+                        label: "mod_by_zero",
+                        goal: "(not (= $r 0))",
+                        decls_before: call_ctx.call_decls.clone(),
+                        assums_before: call_ctx.call_assums.clone(),
+                    })
                 }
-                return "(mod $l $r)"
+                return smt_trunc_mod(l, r)
             }
             if op == "==" { return "(= $l $r)" }
             if op == "!=" { return "(not (= $l $r))" }
@@ -163,10 +208,20 @@ pub fn expr_to_smt_ctx(
             let e = expr_to_smt_ctx(else_expr, env, check_overflow, mut e_safety, mut call_ctx)
             if check_overflow {
                 for sv in t_safety {
-                    safety.push(SafetyVc { label: sv.label.clone(), goal: "(=> $c ${sv.goal})" })
+                    safety.push(SafetyVc {
+                        label: sv.label.clone(),
+                        goal: "(=> $c ${sv.goal})",
+                        decls_before: sv.decls_before.clone(),
+                        assums_before: sv.assums_before.clone(),
+                    })
                 }
                 for sv in e_safety {
-                    safety.push(SafetyVc { label: sv.label.clone(), goal: "(=> (not $c) ${sv.goal})" })
+                    safety.push(SafetyVc {
+                        label: sv.label.clone(),
+                        goal: "(=> (not $c) ${sv.goal})",
+                        decls_before: sv.decls_before.clone(),
+                        assums_before: sv.assums_before.clone(),
+                    })
                 }
             }
             "(ite $c $t $e)"
@@ -185,10 +240,15 @@ pub fn expr_to_smt_ctx(
                 }
                 let dummy: Vec<SafetyVc> = []
                 let dummy_ctx = CallCtx { all_specs: Map.new<str, FnSpec>() }
-                // Caller must establish every callee precondition
+                // Caller must establish every callee precondition (using only assumptions prior to this call)
                 for i in 0..callee_spec.preconds.len() {
                     let pre_smt = expr_to_smt_ctx(callee_spec.preconds[i].clone(), callee_env, false, mut dummy, mut dummy_ctx)
-                    safety.push(SafetyVc { label: "call_${callee}_pre_$i", goal: pre_smt })
+                    safety.push(SafetyVc {
+                        label: "call_${callee}_pre_$i",
+                        goal: pre_smt,
+                        decls_before: call_ctx.call_decls.clone(),
+                        assums_before: call_ctx.call_assums.clone(),
+                    })
                 }
                 // Bind fresh symbolic return value and assume callee postconditions
                 call_ctx.counter = call_ctx.counter + 1
@@ -443,15 +503,18 @@ pub fn check_validity_smt(
     check_validity_smt_timeout(decls, assumptions, goal, label, 5000u64, force_unknown)?
 }
 
-/// Checks satisfiability of `constraints` (used by SIS consistency checking).
-pub fn check_sat_smt(
+/// Checks satisfiability of `constraints` with configurable solver timeout.
+pub fn check_sat_smt_timeout(
     decls: Vec<(str, str)>,
     constraints: Vec<str>,
+    timeout_ms: u64,
     force_unknown: bool,
 ) -> str needs { std.sys.Env, std.sys.Process } fails { AxiomError } {
     if force_unknown { return "unknown" }
+    let t_str: str = ""
+    std.text.push_u64(mut t_str, timeout_ms)
     let lines: Vec<str> = []
-    lines.push("(set-option :timeout 5000)")
+    lines.push("(set-option :timeout $t_str)")
     for d in decls {
         let (name, sort) = d
         lines.push("(declare-const $name $sort)")
@@ -466,6 +529,15 @@ pub fn check_sat_smt(
         _ => "$smt2\n(check-sat)\n"
     }
     run_smt2(script)?.sat_status
+}
+
+/// Checks satisfiability of `constraints` (used by SIS consistency checking).
+pub fn check_sat_smt(
+    decls: Vec<(str, str)>,
+    constraints: Vec<str>,
+    force_unknown: bool,
+) -> str needs { std.sys.Env, std.sys.Process } fails { AxiomError } {
+    check_sat_smt_timeout(decls, constraints, 5000u64, force_unknown)?
 }
 
 /// Computes lowercase hex SHA-256 of a UTF-8 string using Blood's native `std.crypto.sha256`.
@@ -547,10 +619,17 @@ pub fn verify_function_configured(
         for ca in path.call_assums { path_assums.push(ca.clone()) }
 
         // 2a. Safety VCs (overflow, div-by-zero, callee preconditions)
+        // Use ONLY the call declarations/assumptions that were in scope BEFORE each VC was emitted!
         for sv in path.safety_vcs {
+            let sv_decls = decls.clone()
+            for cd in sv.decls_before { sv_decls.push(cd.clone()) }
+            let sv_assums = base_assumptions.clone()
+            for sp in spec_pres { sv_assums.push(sp.clone()) }
+            for pc in path.path_conds { sv_assums.push(pc.clone()) }
+            for ca in sv.assums_before { sv_assums.push(ca.clone()) }
             obligations.push(check_validity_smt_timeout(
-                path_decls.clone(),
-                path_assums.clone(),
+                sv_decls,
+                sv_assums,
                 sv.goal,
                 "path${p_idx}_${sv.label}",
                 timeout_ms,

@@ -155,12 +155,18 @@ priv fn resolve_blood_compiler() -> str needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Env.var("AXIOM_BLOOD_BIN") is Option.Some(b) {
         if b != "" { return b }
     }
-    // Check standard local Blood toolchain path relative to repo root (accounting for 1-level stage dir)
+    // Check standard local Blood toolchain paths relative to caller cwd (accounting for 1-level stage dir)
     if std.sys.Fs.exists(".blood-bin/bin/blood.exe") ?? false {
         return "..\\.blood-bin\\bin\\blood.exe"
     }
+    if std.sys.Fs.exists("blood-fork/.blood-bin/bin/blood.exe") ?? false {
+        return "..\\blood-fork\\.blood-bin\\bin\\blood.exe"
+    }
     if std.sys.Fs.exists(".blood-bin/bin/blood") ?? false {
         return "../.blood-bin/bin/blood"
+    }
+    if std.sys.Fs.exists("blood-fork/.blood-bin/bin/blood") ?? false {
+        return "../blood-fork/.blood-bin/bin/blood"
     }
     "blood"
 }
