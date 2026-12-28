@@ -374,10 +374,11 @@ class Parser:
             self.expect("SEMI")
             return ReturnStmt(val)
 
-        # Tail expression without semicolon acts as implicit return
+        # Mid-block expression statement with `;` executes as discarded binding; tail expression returns
         expr = self.parse_expr()
-        if self.match("SEMI"):
-            return ReturnStmt(expr)
+        had_semi = bool(self.match("SEMI"))
+        if had_semi and self.peek().kind != "RBRACE":
+            return LetStmt("_discard", None, expr)
         return ReturnStmt(expr)
 
     # --- Expressions (precedence climbing) ---

@@ -112,6 +112,7 @@ class _SafetyObligation:
     label: str
     goal: z3.BoolRef
     assumptions_before: Tuple[z3.BoolRef, ...] = ()
+    path_conds_before: Tuple[z3.BoolRef, ...] = ()
 
 
 def expr_to_z3(
@@ -332,6 +333,16 @@ class _ExecPath:
     return_val: Optional[z3.ExprRef]
 
 
+def _stamp_path_conds(
+    vcs: List[_SafetyObligation], start_idx: int, path_conds: List[z3.BoolRef]
+) -> List[_SafetyObligation]:
+    snap = tuple(path_conds)
+    out = list(vcs[:start_idx])
+    for sv in vcs[start_idx:]:
+        out.append(_SafetyObligation(sv.label, sv.goal, sv.assumptions_before, snap))
+    return out
+
+
 def _exec_stmts(
     stmts: Tuple[Stmt, ...],
     env: Dict[str, z3.ExprRef],
@@ -347,6 +358,7 @@ def _exec_stmts(
     rest = stmts[1:]
 
     if isinstance(stmt, LetStmt):
+        start_len = len(safety_vcs)
         local_safety = list(safety_vcs)
         local_assumptions = list(assumptions)
         val = expr_to_z3(
@@ -357,11 +369,14 @@ def _exec_stmts(
             assumptions=local_assumptions,
             exec_state=exec_state,
         )
+        stamped = _stamp_path_conds(local_safety, start_len, path_conds)
         new_env = dict(env)
-        new_env[stmt.name] = val
-        return _exec_stmts(rest, new_env, path_conds, local_assumptions, local_safety, exec_state)
+        if stmt.name != "_discard":
+            new_env[stmt.name] = val
+        return _exec_stmts(rest, new_env, path_conds, local_assumptions, stamped, exec_state)
 
     if isinstance(stmt, ReturnStmt):
+        start_len = len(safety_vcs)
         local_safety = list(safety_vcs)
         local_assumptions = list(assumptions)
         val = expr_to_z3(
@@ -372,9 +387,11 @@ def _exec_stmts(
             assumptions=local_assumptions,
             exec_state=exec_state,
         )
-        return [_ExecPath(path_conds, local_assumptions, local_safety, val)]
+        stamped = _stamp_path_conds(local_safety, start_len, path_conds)
+        return [_ExecPath(path_conds, local_assumptions, stamped, val)]
 
     if isinstance(stmt, IfStmt):
+        start_len = len(safety_vcs)
         local_safety = list(safety_vcs)
         local_assumptions = list(assumptions)
         cond = expr_to_z3(
@@ -385,6 +402,7 @@ def _exec_stmts(
             assumptions=local_assumptions,
             exec_state=exec_state,
         )
+        stamped = _stamp_path_conds(local_safety, start_len, path_conds)
         results: List[_ExecPath] = []
         # Then branch
         then_paths = _exec_stmts(
@@ -392,7 +410,7 @@ def _exec_stmts(
             dict(env),
             path_conds + [cond],
             list(local_assumptions),
-            list(local_safety),
+            list(stamped),
             exec_state,
         )
         for p in then_paths:
@@ -408,7 +426,7 @@ def _exec_stmts(
             dict(env),
             path_conds + [z3.Not(cond)],
             list(local_assumptions),
-            list(local_safety),
+            list(stamped),
             exec_state,
         )
         for p in else_paths:
@@ -510,9 +528,14 @@ def verify_function(
         path_assumptions = base_assumptions + spec_pre_exprs + path.path_conds + path.assumptions
 
         # 2a. Safety VCs (overflow, div-by-zero, callee preconditions)
-        # Use ONLY assumptions established prior to each safety VC!
+        # Use ONLY path conditions and assumptions established prior to each safety VC!
         for sv in path.safety_vcs:
-            sv_assumptions = base_assumptions + spec_pre_exprs + path.path_conds + list(sv.assumptions_before)
+            sv_assumptions = (
+                base_assumptions
+                + spec_pre_exprs
+                + list(sv.path_conds_before)
+                + list(sv.assumptions_before)
+            )
             obligations.append(
                 check_validity(
                     sv_assumptions,

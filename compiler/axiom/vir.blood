@@ -90,6 +90,11 @@ priv fn check_expr(
             tt
         }
         AxiomExpr.Call { callee, args } => {
+            if in_spec {
+                fail AxiomError.TypeCheck {
+                    msg: "Function call '$callee' inside requires/ensures is not supported in Axiom v0.2"
+                }
+            }
             let sig = match sigs.lookup(callee) {
                 Option.Some(s) => s
                 Option.None => fail AxiomError.TypeCheck { msg: "Unknown function '$callee'" }
@@ -197,7 +202,14 @@ pub fn check_spec_file(spec_file: SpecFile) -> Map<str, FnSpec> fails { AxiomErr
             fail AxiomError.TypeCheck { msg: "Duplicate specification for '${fn_spec.name}'" }
         }
         let ptypes: Vec<str> = []
+        let seen_params: Set<str> = Set.new<str>()
         for p in fn_spec.params {
+            if p.name == "result" {
+                fail AxiomError.TypeCheck { msg: "Parameter cannot be named 'result' in '${fn_spec.name}'" }
+            }
+            if !seen_params.insert(p.name.clone()) {
+                fail AxiomError.TypeCheck { msg: "Duplicate parameter '${p.name}' in '${fn_spec.name}'" }
+            }
             if !is_valid_type(p.type_name) {
                 fail AxiomError.TypeCheck { msg: "Unknown param type '${p.type_name}' in '${fn_spec.name}'" }
             }
@@ -306,6 +318,11 @@ pub fn lower_to_vir(spec_file: SpecFile, impl_file: ImplFile) -> Vec<VerifiedFnI
             }
         }
 
+        if fn_impl.postconds.len() > 0 {
+            fail AxiomError.TypeCheck {
+                msg: "SIS violation in '${fn_impl.name}': implementations cannot define ensures clauses (place authoritative postconditions in .spec.ax)"
+            }
+        }
         let param_env: Map<str, str> = Map.new<str, str>()
         for p in fn_impl.params { param_env.insert(p.name.clone(), p.type_name.clone()) }
         for r in fn_impl.preconds {

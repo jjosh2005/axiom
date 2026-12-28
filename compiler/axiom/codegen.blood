@@ -54,9 +54,13 @@ priv fn emit_stmts(stmts: Vec<AxiomStmt>, depth: u64, mut lines: Vec<str>) {
         match stmt {
             AxiomStmt.Let { name, type_name, value } => {
                 let expr_s = emit_expr(value)
-                match type_name {
-                    Option.Some(t) => lines.push("${pad}let v_$name: ${blood_type(t)} = $expr_s")
-                    Option.None => lines.push("${pad}let v_$name = $expr_s")
+                if name == "_discard" {
+                    lines.push("${pad}let _ = $expr_s")
+                } else {
+                    match type_name {
+                        Option.Some(t) => lines.push("${pad}let v_$name: ${blood_type(t)} = $expr_s")
+                        Option.None => lines.push("${pad}let v_$name = $expr_s")
+                    }
                 }
             }
             AxiomStmt.If { cond, then_body, else_body } => {

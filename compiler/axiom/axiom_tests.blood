@@ -453,3 +453,63 @@ fn guarded_div_pos(a: i64, b: i64) -> i64 {
         assert vmsg.contains("SIS-CONSISTENCY")
     }
 }
+
+test "axiom: 13 regression checks (dup/result params, impl ensures SIS reject, mid-block expr stmt, path-cond scoping)" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } {
+        // 1. Duplicate parameter name and 'result' parameter name must be rejected
+        let dup_spec = parse_spec("spec fn dup(x: i64, x: i64) -> i64 ensures { result == x }")?
+        let dup_rejected = try { let _ = check_spec_file(dup_spec)?; false } catch {
+            AxiomError.TypeCheck { .. } => true
+            _ => false
+        }
+        assert dup_rejected
+
+        let res_spec = parse_spec("spec fn bad(result: i64) -> i64 ensures { result == 0 }")?
+        let res_rejected = try { let _ = check_spec_file(res_spec)?; false } catch {
+            AxiomError.TypeCheck { .. } => true
+            _ => false
+        }
+        assert res_rejected
+
+        // 2. Impl cannot redefine `ensures`
+        let ok_spec = parse_spec("spec fn inc(x: i64) -> i64 requires { x < i64::MAX } ensures { result == x + 1 }")?
+        let bad_impl_ens = parse_impl("fn inc(x: i64) -> i64 ensures { true } { return x + 1 }")?
+        let ens_rejected = try { let _ = lower_to_vir(ok_spec, bad_impl_ens)?; false } catch {
+            AxiomError.TypeCheck { .. } => true
+            _ => false
+        }
+        assert ens_rejected
+
+        // 3. Mid-block expression statement with `;` does NOT early-return and emits `let _ = ...`
+        let expr_spec = parse_spec("""
+spec fn log_and_inc() -> i64
+    needs { Console }
+    ensures { result == 42 }
+""")?
+        let expr_impl = parse_impl("""
+fn log_and_inc() -> i64
+    needs { Console }
+{
+    console_print_i64(41);
+    return 42;
+}
+""")?
+        let expr_vir = lower_to_vir(expr_spec, expr_impl)?
+        assert verify_function_with_specs(expr_vir[0].clone(), check_spec_file(expr_spec)?, false)?.status == VerifyStatus.Verified
+        let gen = emit_blood_program(expr_vir, "log_and_inc")?
+        assert gen.contains("let _ = ax_console_print_i64(41i64)")
+
+        // 4. Unguarded division BEFORE `x != 0` in `&&` is REFUTED
+        let bad_order_spec = parse_spec("spec fn bad_guard(x: i64) -> i64 ensures { result == 0 || result == 1 }")?
+        let bad_order_impl = parse_impl("""
+fn bad_guard(x: i64) -> i64 {
+    if 10 / x == 0 && x != 0 {
+        return 1
+    } else {
+        return 0
+    }
+}
+""")?
+        assert verify_function(lower_to_vir(bad_order_spec, bad_order_impl)?[0].clone(), false)?.status == VerifyStatus.Refuted
+    }
+}

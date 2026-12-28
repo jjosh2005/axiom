@@ -376,7 +376,10 @@ priv fn parse_stmt(mut p: Parser) -> AxiomStmt fails { AxiomError } {
         return AxiomStmt.Return { value: val }
     }
     let val = parse_expr(mut p)?
-    let _ = match_kind(mut p, "SEMI")
+    let had_semi = match_kind(mut p, "SEMI")
+    if had_semi && peek(p).kind != "RBRACE" {
+        return AxiomStmt.Let { name: "_discard", type_name: Option.None, value: val }
+    }
     AxiomStmt.Return { value: val }
 }
 

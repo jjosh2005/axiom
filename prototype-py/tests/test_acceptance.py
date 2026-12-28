@@ -464,6 +464,34 @@ class TestAxiomAcceptanceCriteria(unittest.TestCase):
         vir = lower_to_vir(spec, impl)
         self.assertEqual(verify_function(vir[0], all_specs).status, VerifyStatus.VERIFIED)
 
+    # 14. Regression: duplicate/result params, impl ensures reject, unguarded order rejected
+    def test_14_dup_params_impl_ensures_and_guard_order(self) -> None:
+        with self.assertRaises(TypeCheckError):
+            check_spec_file(parse_spec("spec fn dup(x: i64, x: i64) -> i64 ensures { result == x }"))
+        with self.assertRaises(TypeCheckError):
+            check_spec_file(parse_spec("spec fn bad(result: i64) -> i64 ensures { result == 0 }"))
+
+        ok_spec = parse_spec("spec fn inc(x: i64) -> i64 requires { x < i64::MAX } ensures { result == x + 1 }")
+        bad_impl = parse_impl("fn inc(x: i64) -> i64 ensures { true } { return x + 1; }")
+        with self.assertRaises(TypeCheckError):
+            lower_to_vir(ok_spec, bad_impl)
+
+        bad_guard_spec = parse_spec("spec fn bad_guard(x: i64) -> i64 ensures { result == 0 || result == 1 }")
+        bad_guard_impl = parse_impl(
+            """
+            fn bad_guard(x: i64) -> i64 {
+                if 10 / x == 0 && x != 0 { return 1; } else { return 0; }
+            }
+            """
+        )
+        self.assertEqual(
+            verify_function(
+                lower_to_vir(bad_guard_spec, bad_guard_impl)[0],
+                check_spec_file(bad_guard_spec),
+            ).status,
+            VerifyStatus.REFUTED,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

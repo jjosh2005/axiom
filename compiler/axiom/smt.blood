@@ -67,6 +67,7 @@ pub fn smt_sort(type_name: str) -> str {
 pub struct SafetyVc {
     pub label: str
     pub goal: str
+    pub path_conds_before: Vec<str> = []
     pub decls_before: Vec<(str, str)> = []
     pub assums_before: Vec<str> = []
 }
@@ -339,6 +340,25 @@ priv struct ExecPath {
     priv return_val: Option<str>
 }
 
+priv fn stamp_path_conds(vcs: Vec<SafetyVc>, start_idx: u64, conds: Vec<str>) -> Vec<SafetyVc> {
+    let out: Vec<SafetyVc> = []
+    for i in 0..vcs.len() {
+        let sv = vcs[i].clone()
+        if i >= start_idx {
+            out.push(SafetyVc {
+                label: sv.label,
+                goal: sv.goal,
+                path_conds_before: conds.clone(),
+                decls_before: sv.decls_before,
+                assums_before: sv.assums_before,
+            })
+        } else {
+            out.push(sv)
+        }
+    }
+    out
+}
+
 priv fn exec_stmts_from(
     stmts: Vec<AxiomStmt>,
     idx: u64,
@@ -360,32 +380,40 @@ priv fn exec_stmts_from(
     let stmt = stmts[idx].clone()
     match stmt {
         AxiomStmt.Let { name, value, .. } => {
+            let start_len = safety_vcs.len()
             let local_safety = safety_vcs.clone()
             let val_smt = expr_to_smt_ctx(value, env, check_overflow, mut local_safety, mut call_ctx)
+            let stamped = stamp_path_conds(local_safety, start_len, path_conds)
             let next_env = env.clone()
-            next_env.insert(name, val_smt)
-            exec_stmts_from(stmts, idx + 1, next_env, path_conds, local_safety, check_overflow, mut call_ctx)
+            if name != "_discard" {
+                next_env.insert(name, val_smt)
+            }
+            exec_stmts_from(stmts, idx + 1, next_env, path_conds, stamped, check_overflow, mut call_ctx)
         }
         AxiomStmt.Return { value } => {
+            let start_len = safety_vcs.len()
             let local_safety = safety_vcs.clone()
             let val_smt = expr_to_smt_ctx(value, env, check_overflow, mut local_safety, mut call_ctx)
+            let stamped = stamp_path_conds(local_safety, start_len, path_conds)
             [ExecPath {
                 path_conds: path_conds.clone(),
-                safety_vcs: local_safety,
+                safety_vcs: stamped,
                 call_decls: call_ctx.call_decls.clone(),
                 call_assums: call_ctx.call_assums.clone(),
                 return_val: Option.Some(val_smt),
             }]
         }
         AxiomStmt.If { cond, then_body, else_body } => {
+            let start_len = safety_vcs.len()
             let local_safety = safety_vcs.clone()
             let cond_smt = expr_to_smt_ctx(cond, env, check_overflow, mut local_safety, mut call_ctx)
+            let stamped = stamp_path_conds(local_safety, start_len, path_conds)
             let results: Vec<ExecPath> = []
 
             let then_ctx = call_ctx.clone()
             let then_conds = path_conds.clone()
             then_conds.push(cond_smt.clone())
-            let then_paths = exec_stmts_from(then_body, 0, env.clone(), then_conds, local_safety.clone(), check_overflow, mut then_ctx)
+            let then_paths = exec_stmts_from(then_body, 0, env.clone(), then_conds, stamped.clone(), check_overflow, mut then_ctx)
             for p in then_paths {
                 if p.return_val is Option.Some {
                     results.push(p.clone())
@@ -405,7 +433,7 @@ priv fn exec_stmts_from(
             let else_ctx = call_ctx.clone()
             let else_conds = path_conds.clone()
             else_conds.push("(not $cond_smt)")
-            let else_paths = exec_stmts_from(else_body, 0, env.clone(), else_conds, local_safety.clone(), check_overflow, mut else_ctx)
+            let else_paths = exec_stmts_from(else_body, 0, env.clone(), else_conds, stamped, check_overflow, mut else_ctx)
             for p in else_paths {
                 if p.return_val is Option.Some {
                     results.push(p.clone())
@@ -666,13 +694,13 @@ pub fn verify_function_configured(
         for ca in path.call_assums { path_assums.push(ca.clone()) }
 
         // 2a. Safety VCs (overflow, div-by-zero, callee preconditions)
-        // Use ONLY the call declarations/assumptions that were in scope BEFORE each VC was emitted!
+        // Use ONLY the path conditions and call assumptions that held BEFORE each VC was emitted!
         for sv in path.safety_vcs {
             let sv_decls = decls.clone()
             for cd in sv.decls_before { sv_decls.push(cd.clone()) }
             let sv_assums = base_assumptions.clone()
             for sp in spec_pres { sv_assums.push(sp.clone()) }
-            for pc in path.path_conds { sv_assums.push(pc.clone()) }
+            for pc in sv.path_conds_before { sv_assums.push(pc.clone()) }
             for ca in sv.assums_before { sv_assums.push(ca.clone()) }
             obligations.push(check_validity_smt_timeout(
                 sv_decls,

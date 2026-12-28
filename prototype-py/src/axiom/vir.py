@@ -103,6 +103,10 @@ def _check_expr(
             raise TypeCheckError(f"If expression branches have mismatched types: {tt} vs {et}")
         return tt
     if isinstance(expr, CallExpr):
+        if in_spec:
+            raise TypeCheckError(
+                f"Function call {expr.callee!r} inside requires/ensures is not supported in Axiom v0.2"
+            )
         if expr.callee not in fn_sigs:
             raise TypeCheckError(f"Unknown function {expr.callee!r}")
         param_types, ret_type, callee_effects = fn_sigs[expr.callee]
@@ -182,7 +186,13 @@ def check_spec_file(spec_file: SpecFile) -> Dict[str, FnSpec]:
     for fn in spec_file.functions:
         if fn.name in specs:
             raise TypeCheckError(f"Duplicate specification for function {fn.name!r}")
+        seen_params: Set[str] = set()
         for p in fn.params:
+            if p.name == "result":
+                raise TypeCheckError(f"Parameter cannot be named 'result' in {fn.name!r}")
+            if p.name in seen_params:
+                raise TypeCheckError(f"Duplicate parameter {p.name!r} in {fn.name!r}")
+            seen_params.add(p.name)
             if p.type_name not in VALID_TYPES:
                 raise TypeCheckError(f"Unknown parameter type {p.type_name!r} in {fn.name!r}")
         if fn.ret_type not in VALID_TYPES:
@@ -261,6 +271,10 @@ def lower_to_vir(spec_file: SpecFile, impl_file: ImplFile) -> List[VerifiedFnIR]
                 f"Effect violation in {impl.name!r}: implementation requires undeclared effects {extra}"
             )
 
+        if impl.ensures:
+            raise TypeCheckError(
+                f"SIS violation in {impl.name!r}: implementations cannot define ensures clauses"
+            )
         # Check any impl-level contracts (if present) for well-typedness
         param_env = {p.name: p.type_name for p in impl.params}
         for req in impl.requires:
