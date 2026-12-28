@@ -1,0 +1,575 @@
+/// Lexer and recursive-descent parser for Axiom `.spec.ax` and `.impl.ax` files.
+namespace blood.axiom;
+
+priv struct Token {
+    priv kind: str
+    priv value: str
+    priv line: u64
+    priv col: u64
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || is_digit(b)
+}
+
+priv fn keyword_kind(word: str) -> str {
+    match word {
+        "spec" => "SPEC"
+        "fn" => "FN"
+        "let" => "LET"
+        "if" => "IF"
+        "else" => "ELSE"
+        "return" => "RETURN"
+        "true" => "TRUE"
+        "false" => "FALSE"
+        "needs" => "NEEDS"
+        "modifies" => "MODIFIES"
+        "requires" => "REQUIRES"
+        "ensures" => "ENSURES"
+        "mut" => "MUT"
+        "version" => "VERSION"
+        _ => "IDENT"
+    }
+}
+
+priv fn tokenize(source: str) -> Vec<Token> fails { AxiomError } {
+    let tokens: Vec<Token> = []
+    let i: u64 = 0
+    let n: u64 = source.len()
+    let line: u64 = 1
+    let col: u64 = 1
+
+    while i < n {
+        let ch: u8 = source.byte(i)
+        if ch == ' ' || ch == '\t' || ch == '\r' {
+            i = i + 1
+            col = col + 1
+            continue
+        }
+        if ch == '\n' {
+            i = i + 1
+            line = line + 1
+            col = 1
+            continue
+        }
+        // Line comment: // ...
+        if ch == '/' && i + 1 < n && source.byte(i + 1) == '/' {
+            i = i + 2
+            col = col + 2
+            while i < n && source.byte(i) != '\n' {
+                i = i + 1
+                col = col + 1
+            }
+            continue
+        }
+        // String literal
+        if ch == '"' {
+            let start_col = col
+            i = i + 1
+            col = col + 1
+            let start = i
+            while i < n && source.byte(i) != '"' {
+                i = i + 1
+                col = col + 1
+            }
+            if i >= n {
+                fail AxiomError.Parse { msg: "Unterminated string literal at ${line}:${start_col}" }
+            }
+            let val = source[start..i].clone()
+            i = i + 1
+            col = col + 1
+            tokens.push(Token { kind: "STRING", value: val, line, col: start_col })
+            continue
+        }
+        // Integer literal
+        if is_digit(ch) {
+            let start_col = col
+            let buf: str = ""
+            while i < n && (is_digit(source.byte(i)) || source.byte(i) == '_') {
+                if source.byte(i) != '_' {
+                    buf.push(source[i..(i + 1)].clone())
+                }
+                i = i + 1
+                col = col + 1
+            }
+            tokens.push(Token { kind: "INT", value: buf, line, col: start_col })
+            continue
+        }
+        // Identifier or keyword
+        if is_ident_start(ch) {
+            let start_col = col
+            let start = i
+            while i < n && is_ident_cont(source.byte(i)) {
+                i = i + 1
+                col = col + 1
+            }
+            let word = source[start..i].clone()
+            let kind = keyword_kind(word)
+            tokens.push(Token { kind, value: word, line, col: start_col })
+            continue
+        }
+        // Two-char operators
+        if i + 1 < n {
+            let two = source[i..(i + 2)].clone()
+            let two_kind: str = match two {
+                "->" => "ARROW"
+                "=>" => "FAT_ARROW"
+                "==" => "EQ"
+                "!=" => "NEQ"
+                "<=" => "LE"
+                ">=" => "GE"
+                "&&" => "AND"
+                "||" => "OR"
+                "::" => "DCOLON"
+                _ => ""
+            }
+            if two_kind != "" {
+                tokens.push(Token { kind: two_kind, value: two, line, col })
+                i = i + 2
+                col = col + 2
+                continue
+            }
+        }
+        // Single-char tokens
+        let one = source[i..(i + 1)].clone()
+        let one_kind: str = match one {
+            "(" => "LPAREN"
+            ")" => "RPAREN"
+            "{" => "LBRACE"
+            "}" => "RBRACE"
+            "," => "COMMA"
+            ":" => "COLON"
+            ";" => "SEMI"
+            "+" => "PLUS"
+            "-" => "MINUS"
+            "*" => "STAR"
+            "/" => "SLASH"
+            "%" => "PERCENT"
+            "<" => "LT"
+            ">" => "GT"
+            "!" => "BANG"
+            "=" => "ASSIGN"
+            _ => ""
+        }
+        if one_kind != "" {
+            tokens.push(Token { kind: one_kind, value: one, line, col })
+            i = i + 1
+            col = col + 1
+            continue
+        }
+        fail AxiomError.Parse { msg: "Unexpected character '$one' at ${line}:${col}" }
+    }
+
+    tokens.push(Token { kind: "EOF", value: "", line, col })
+    tokens
+}
+
+priv struct Parser {
+    priv tokens: Vec<Token>
+    priv pos: u64 = 0
+}
+
+priv fn peek(p: Parser) -> Token {
+    let idx: u64 = if p.pos < p.tokens.len() { p.pos } else { p.tokens.len() - 1 }
+    p.tokens[idx].clone()
+}
+
+priv fn advance(mut p: Parser) -> Token {
+    let tok = peek(p)
+    if p.pos < p.tokens.len() {
+        p.pos = p.pos + 1
+    }
+    tok
+}
+
+priv fn match_kind(mut p: Parser, kind: str) -> bool {
+    if peek(p).kind == kind {
+        let _ = advance(mut p)
+        return true
+    }
+    false
+}
+
+priv fn expect(mut p: Parser, kind: str) -> Token fails { AxiomError } {
+    let tok = peek(p)
+    if tok.kind != kind {
+        fail AxiomError.Parse {
+            msg: "Expected $kind, got ${tok.kind} ('${tok.value}') at ${tok.line}:${tok.col}"
+        }
+    }
+    advance(mut p)
+}
+
+priv fn parse_params(mut p: Parser) -> Vec<AxiomParam> fails { AxiomError } {
+    let _ = expect(mut p, "LPAREN")?
+    let params: Vec<AxiomParam> = []
+    if peek(p).kind != "RPAREN" {
+        loop {
+            let is_mut = match_kind(mut p, "MUT")
+            let pname = expect(mut p, "IDENT")?.value
+            let _ = expect(mut p, "COLON")?
+            let ptype = expect(mut p, "IDENT")?.value
+            params.push(AxiomParam { name: pname, type_name: ptype, is_mut })
+            if !match_kind(mut p, "COMMA") { break }
+        }
+    }
+    let _ = expect(mut p, "RPAREN")?
+    params
+}
+
+priv fn parse_ident_block(mut p: Parser) -> Vec<str> fails { AxiomError } {
+    let _ = expect(mut p, "LBRACE")?
+    let items: Vec<str> = []
+    while peek(p).kind != "RBRACE" {
+        items.push(expect(mut p, "IDENT")?.value.clone())
+        let _ = match_kind(mut p, "COMMA")
+    }
+    let _ = expect(mut p, "RBRACE")?
+    items
+}
+
+priv fn parse_clause_exprs(mut p: Parser) -> Vec<AxiomExpr> fails { AxiomError } {
+    let _ = expect(mut p, "LBRACE")?
+    let exprs: Vec<AxiomExpr> = []
+    while peek(p).kind != "RBRACE" {
+        exprs.push(parse_expr(mut p)?)
+        let _ = match_kind(mut p, "SEMI")
+        let _ = match_kind(mut p, "COMMA")
+    }
+    let _ = expect(mut p, "RBRACE")?
+    exprs
+}
+
+priv struct ParsedClauses {
+    priv effects: Vec<str> = []
+    priv modifies: Vec<str> = []
+    priv preconds: Vec<AxiomExpr> = []
+    priv postconds: Vec<AxiomExpr> = []
+    priv version: str = "1.0"
+}
+
+priv fn parse_clauses(mut p: Parser) -> ParsedClauses fails { AxiomError } {
+    let out = ParsedClauses {}
+    loop {
+        let k = peek(p).kind
+        if k == "NEEDS" {
+            let _ = advance(mut p)
+            for e in parse_ident_block(mut p)? { out.effects.push(e.clone()) }
+        } else if k == "MODIFIES" {
+            let _ = advance(mut p)
+            for m in parse_ident_block(mut p)? { out.modifies.push(m.clone()) }
+        } else if k == "REQUIRES" {
+            let _ = advance(mut p)
+            for r in parse_clause_exprs(mut p)? { out.preconds.push(r.clone()) }
+        } else if k == "ENSURES" {
+            let _ = advance(mut p)
+            for e in parse_clause_exprs(mut p)? { out.postconds.push(e.clone()) }
+        } else if k == "VERSION" {
+            let _ = advance(mut p)
+            out.version = expect(mut p, "STRING")?.value
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn parse_fn_spec(mut p: Parser) -> FnSpec fails { AxiomError } {
+    let _ = match_kind(mut p, "SPEC")
+    let _ = expect(mut p, "FN")?
+    let name = expect(mut p, "IDENT")?.value
+    let params = parse_params(mut p)?
+    let ret_type: str = if match_kind(mut p, "ARROW") {
+        expect(mut p, "IDENT")?.value
+    } else {
+        "unit"
+    }
+    let c = parse_clauses(mut p)?
+    let _ = match_kind(mut p, "SEMI")
+    FnSpec {
+        name,
+        params,
+        ret_type,
+        effects: c.effects,
+        modifies: c.modifies,
+        preconds: c.preconds,
+        postconds: c.postconds,
+        version: c.version,
+    }
+}
+
+priv fn parse_fn_impl(mut p: Parser) -> FnImpl fails { AxiomError } {
+    let _ = expect(mut p, "FN")?
+    let name = expect(mut p, "IDENT")?.value
+    let params = parse_params(mut p)?
+    let ret_type: str = if match_kind(mut p, "ARROW") {
+        expect(mut p, "IDENT")?.value
+    } else {
+        "unit"
+    }
+    let c = parse_clauses(mut p)?
+    let body = parse_block(mut p)?
+    FnImpl {
+        name,
+        params,
+        ret_type,
+        effects: c.effects,
+        modifies: c.modifies,
+        preconds: c.preconds,
+        postconds: c.postconds,
+        body,
+    }
+}
+
+priv fn parse_block(mut p: Parser) -> Vec<AxiomStmt> fails { AxiomError } {
+    let _ = expect(mut p, "LBRACE")?
+    let stmts: Vec<AxiomStmt> = []
+    while peek(p).kind != "RBRACE" {
+        stmts.push(parse_stmt(mut p)?)
+    }
+    let _ = expect(mut p, "RBRACE")?
+    stmts
+}
+
+priv fn parse_stmt(mut p: Parser) -> AxiomStmt fails { AxiomError } {
+    let k = peek(p).kind
+    if k == "LET" {
+        let _ = advance(mut p)
+        let name = expect(mut p, "IDENT")?.value
+        let type_name: Option<str> = if match_kind(mut p, "COLON") {
+            Option.Some(expect(mut p, "IDENT")?.value)
+        } else {
+            Option.None
+        }
+        let _ = expect(mut p, "ASSIGN")?
+        let val = parse_expr(mut p)?
+        let _ = match_kind(mut p, "SEMI")
+        return AxiomStmt.Let { name, type_name, value: val }
+    }
+    if k == "IF" {
+        let _ = advance(mut p)
+        let cond = parse_expr(mut p)?
+        let then_body = parse_block(mut p)?
+        let else_body: Vec<AxiomStmt> = if match_kind(mut p, "ELSE") {
+            if peek(p).kind == "IF" {
+                [parse_stmt(mut p)?]
+            } else {
+                parse_block(mut p)?
+            }
+        } else {
+            []
+        }
+        return AxiomStmt.If { cond, then_body, else_body }
+    }
+    if k == "RETURN" {
+        let _ = advance(mut p)
+        let val = parse_expr(mut p)?
+        let _ = match_kind(mut p, "SEMI")
+        return AxiomStmt.Return { value: val }
+    }
+    let val = parse_expr(mut p)?
+    let _ = match_kind(mut p, "SEMI")
+    AxiomStmt.Return { value: val }
+}
+
+priv fn parse_expr(mut p: Parser) -> AxiomExpr fails { AxiomError } {
+    parse_implies(mut p)?
+}
+
+priv fn parse_implies(mut p: Parser) -> AxiomExpr fails { AxiomError } {
+    let left = parse_or(mut p)?
+    if match_kind(mut p, "FAT_ARROW") {
+        let right = parse_implies(mut p)?
+        return AxiomExpr.Binary { op: "=>", left, right }
+    }
+    left
+}
+
+priv fn parse_or(mut p: Parser) -> AxiomExpr fails { AxiomError } {
+    let left = parse_and(mut p)?
+    while match_kind(mut p, "OR") {
+        let right = parse_and(mut p)?
+        left = AxiomExpr.Binary { op: "||", left, right }
+    }
+    left
+}
+
+priv fn parse_and(mut p: Parser) -> AxiomExpr fails { AxiomError } {
+    let left = parse_equality(mut p)?
+    while match_kind(mut p, "AND") {
+        let right = parse_equality(mut p)?
+        left = AxiomExpr.Binary { op: "&&", left, right }
+    }
+    left
+}
+
+priv fn parse_equality(mut p: Parser) -> AxiomExpr fails { AxiomError } {
+    let left = parse_comparison(mut p)?
+    loop {
+        let k = peek(p).kind
+        if k == "EQ" || k == "NEQ" {
+            let op = advance(mut p).value
+            let right = parse_comparison(mut p)?
+            left = AxiomExpr.Binary { op, left, right }
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn parse_comparison(mut p: Parser) -> AxiomExpr fails { AxiomError } {
+    let left = parse_additive(mut p)?
+    loop {
+        let k = peek(p).kind
+        if k == "LT" || k == "LE" || k == "GT" || k == "GE" {
+            let op = advance(mut p).value
+            let right = parse_additive(mut p)?
+            left = AxiomExpr.Binary { op, left, right }
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn parse_additive(mut p: Parser) -> AxiomExpr fails { AxiomError } {
+    let left = parse_multiplicative(mut p)?
+    loop {
+        let k = peek(p).kind
+        if k == "PLUS" || k == "MINUS" {
+            let op = advance(mut p).value
+            let right = parse_multiplicative(mut p)?
+            left = AxiomExpr.Binary { op, left, right }
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn parse_multiplicative(mut p: Parser) -> AxiomExpr fails { AxiomError } {
+    let left = parse_unary(mut p)?
+    loop {
+        let k = peek(p).kind
+        if k == "STAR" || k == "SLASH" || k == "PERCENT" {
+            let op = advance(mut p).value
+            let right = parse_unary(mut p)?
+            left = AxiomExpr.Binary { op, left, right }
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn parse_unary(mut p: Parser) -> AxiomExpr fails { AxiomError } {
+    let k = peek(p).kind
+    if k == "MINUS" || k == "BANG" {
+        let op = advance(mut p).value
+        let operand = parse_unary(mut p)?
+        if op == "-" {
+            if operand is AxiomExpr.IntLit { value } {
+                return AxiomExpr.IntLit { value: -value }
+            }
+        }
+        return AxiomExpr.Unary { op, operand }
+    }
+    parse_primary(mut p)?
+}
+
+priv fn parse_primary(mut p: Parser) -> AxiomExpr fails { AxiomError } {
+    let tok = peek(p)
+    if tok.kind == "INT" {
+        let _ = advance(mut p)
+        let n = try { std.num.parse_i64(tok.value)? } catch {
+            std.Malformed {} => fail AxiomError.Parse { msg: "Invalid integer '${tok.value}'" }
+            std.Overflow {} => fail AxiomError.Parse { msg: "Integer overflow '${tok.value}'" }
+        }
+        return AxiomExpr.IntLit { value: n }
+    }
+    if tok.kind == "TRUE" {
+        let _ = advance(mut p)
+        return AxiomExpr.BoolLit { value: true }
+    }
+    if tok.kind == "FALSE" {
+        let _ = advance(mut p)
+        return AxiomExpr.BoolLit { value: false }
+    }
+    if tok.kind == "IF" {
+        let _ = advance(mut p)
+        let cond = parse_expr(mut p)?
+        let _ = expect(mut p, "LBRACE")?
+        let then_e = parse_expr(mut p)?
+        let _ = expect(mut p, "RBRACE")?
+        let _ = expect(mut p, "ELSE")?
+        let _ = expect(mut p, "LBRACE")?
+        let else_e = parse_expr(mut p)?
+        let _ = expect(mut p, "RBRACE")?
+        return AxiomExpr.IfExpr { cond, then_expr: then_e, else_expr: else_e }
+    }
+    if tok.kind == "LPAREN" {
+        let _ = advance(mut p)
+        let inner = parse_expr(mut p)?
+        let _ = expect(mut p, "RPAREN")?
+        return inner
+    }
+    if tok.kind == "IDENT" {
+        let _ = advance(mut p)
+        if match_kind(mut p, "DCOLON") {
+            let cname = expect(mut p, "IDENT")?.value
+            if tok.value == "i64" && cname == "MIN" {
+                return AxiomExpr.IntLit { value: AXIOM_I64_MIN }
+            }
+            if tok.value == "i64" && cname == "MAX" {
+                return AxiomExpr.IntLit { value: AXIOM_I64_MAX }
+            }
+            fail AxiomError.Parse { msg: "Unknown constant ${tok.value}::$cname" }
+        }
+        if match_kind(mut p, "LPAREN") {
+            let args: Vec<AxiomExpr> = []
+            if peek(p).kind != "RPAREN" {
+                loop {
+                    args.push(parse_expr(mut p)?)
+                    if !match_kind(mut p, "COMMA") { break }
+                }
+            }
+            let _ = expect(mut p, "RPAREN")?
+            return AxiomExpr.Call { callee: tok.value, args }
+        }
+        return AxiomExpr.Var { name: tok.value }
+    }
+    fail AxiomError.Parse {
+        msg: "Unexpected token ${tok.kind} ('${tok.value}') at ${tok.line}:${tok.col}"
+    }
+}
+
+/// Parses an Axiom `.spec.ax` source string into a `SpecFile`.
+pub fn parse_spec(source: str) -> SpecFile fails { AxiomError } {
+    let tokens = tokenize(source)?
+    let p = Parser { tokens }
+    let fns: Vec<FnSpec> = []
+    while peek(p).kind != "EOF" {
+        fns.push(parse_fn_spec(mut p)?)
+    }
+    SpecFile { functions: fns }
+}
+
+/// Parses an Axiom `.impl.ax` source string into an `ImplFile`.
+pub fn parse_impl(source: str) -> ImplFile fails { AxiomError } {
+    let tokens = tokenize(source)?
+    let p = Parser { tokens }
+    let fns: Vec<FnImpl> = []
+    while peek(p).kind != "EOF" {
+        fns.push(parse_fn_impl(mut p)?)
+    }
+    ImplFile { functions: fns }
+}

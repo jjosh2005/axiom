@@ -1,0 +1,23 @@
+// Axiom v0.2 example specification
+
+spec fn increment(x: i64) -> i64
+    version "1.0"
+    needs { }
+    requires { x < i64::MAX }
+    ensures { result == x + 1 }
+
+spec fn abs_val(x: i64) -> i64
+    version "1.0"
+    needs { }
+    requires { x > i64::MIN }
+    ensures {
+        result >= 0
+        (x >= 0 => result == x)
+        (x < 0 => result == -x)
+    }
+
+spec fn safe_divide(a: i64, b: i64) -> i64
+    version "1.0"
+    needs { }
+    requires { b != 0 && !(a == i64::MIN && b == -1) }
+    ensures { result == a / b }

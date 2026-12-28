@@ -1,0 +1,621 @@
+/// Pure-Blood SMT-LIB2 Verification Condition (VC) generator and external Z3 solver bridge.
+namespace blood.axiom;
+
+/// Strict tri-state verification outcome. `Unknown` is never promoted to `Verified`.
+@derive(Copy, Eq)
+pub enum VerifyStatus {
+    Verified
+    Refuted
+    Unknown
+}
+
+pub fn verify_status_str(s: VerifyStatus) -> str {
+    match s {
+        VerifyStatus.Verified => "Verified"
+        VerifyStatus.Refuted => "Refuted"
+        VerifyStatus.Unknown => "Unknown"
+    }
+}
+
+pub struct ObligationResult {
+    pub label: str
+    pub status: VerifyStatus
+    pub counterexample: str = ""
+    pub reason: str = ""
+    pub smt2: str = ""
+}
+
+pub struct FunctionVerifyResult {
+    pub name: str
+    pub status: VerifyStatus
+    pub obligations: Vec<ObligationResult> = []
+    pub vc_hash: str = ""
+    pub solver_version: str = "z3-smt2"
+}
+
+pub fn smt_i64_min() -> str {
+    "(- 9223372036854775808)"
+}
+
+pub fn smt_i64_max() -> str {
+    "9223372036854775807"
+}
+
+pub fn smt_int_lit(v: i64) -> str {
+    if v == AXIOM_I64_MIN {
+        return smt_i64_min()
+    }
+    if v < 0i64 {
+        let pos: i64 = -v
+        let s: str = ""
+        std.text.push_i64(mut s, pos)
+        return "(- $s)"
+    }
+    let s: str = ""
+    std.text.push_i64(mut s, v)
+    s
+}
+
+pub fn smt_i64_bounds(expr: str) -> str {
+    "(and (>= $expr ${smt_i64_min()}) (<= $expr ${smt_i64_max()}))"
+}
+
+pub fn smt_sort(type_name: str) -> str {
+    if type_name == "bool" { "Bool" } else { "Int" }
+}
+
+pub struct SafetyVc {
+    pub label: str
+    pub goal: str
+}
+
+/// Tracks fresh symbolic call variables and callee postcondition assumptions during symbolic execution.
+pub struct CallCtx {
+    pub all_specs: Map<str, FnSpec>
+    pub counter: u64 = 0
+    pub call_decls: Vec<(str, str)> = []
+    pub call_assums: Vec<str> = []
+}
+
+/// Converts an `AxiomExpr` into an SMT-LIB2 term, optionally collecting overflow/div-by-zero VCs
+/// and enforcing callee preconditions / assuming callee postconditions via `call_ctx`.
+pub fn expr_to_smt_ctx(
+    expr: AxiomExpr,
+    env: Map<str, str>,
+    check_overflow: bool,
+    mut safety: Vec<SafetyVc>,
+    mut call_ctx: CallCtx,
+) -> str {
+    match expr {
+        AxiomExpr.IntLit { value } => smt_int_lit(value)
+        AxiomExpr.BoolLit { value } => if value { "true" } else { "false" }
+        AxiomExpr.Var { name } => match env.lookup(name) {
+            Option.Some(mapped) => mapped
+            Option.None => name.clone()
+        }
+        AxiomExpr.Unary { op, operand } => {
+            let v = expr_to_smt_ctx(operand, env, check_overflow, mut safety, mut call_ctx)
+            if op == "-" {
+                let res = "(- $v)"
+                if check_overflow {
+                    safety.push(SafetyVc { label: "negation_overflow", goal: smt_i64_bounds(res) })
+                }
+                return res
+            }
+            "(not $v)"
+        }
+        AxiomExpr.Binary { op, left, right } => {
+            let l = expr_to_smt_ctx(left, env, check_overflow, mut safety, mut call_ctx)
+            let r = expr_to_smt_ctx(right, env, check_overflow, mut safety, mut call_ctx)
+            if op == "+" {
+                let res = "(+ $l $r)"
+                if check_overflow {
+                    safety.push(SafetyVc { label: "add_overflow", goal: smt_i64_bounds(res) })
+                }
+                return res
+            }
+            if op == "-" {
+                let res = "(- $l $r)"
+                if check_overflow {
+                    safety.push(SafetyVc { label: "sub_overflow", goal: smt_i64_bounds(res) })
+                }
+                return res
+            }
+            if op == "*" {
+                let res = "(* $l $r)"
+                if check_overflow {
+                    safety.push(SafetyVc { label: "mul_overflow", goal: smt_i64_bounds(res) })
+                }
+                return res
+            }
+            if op == "/" {
+                if check_overflow {
+                    safety.push(SafetyVc { label: "div_by_zero", goal: "(not (= $r 0))" })
+                    safety.push(SafetyVc {
+                        label: "div_overflow",
+                        goal: "(not (and (= $l ${smt_i64_min()}) (= $r (- 1))))",
+                    })
+                }
+                return "(div $l $r)"
+            }
+            if op == "%" {
+                if check_overflow {
+                    safety.push(SafetyVc { label: "mod_by_zero", goal: "(not (= $r 0))" })
+                }
+                return "(mod $l $r)"
+            }
+            if op == "==" { return "(= $l $r)" }
+            if op == "!=" { return "(not (= $l $r))" }
+            if op == "<" { return "(< $l $r)" }
+            if op == "<=" { return "(<= $l $r)" }
+            if op == ">" { return "(> $l $r)" }
+            if op == ">=" { return "(>= $l $r)" }
+            if op == "&&" { return "(and $l $r)" }
+            if op == "||" { return "(or $l $r)" }
+            if op == "=>" { return "(=> $l $r)" }
+            "false"
+        }
+        AxiomExpr.IfExpr { cond, then_expr, else_expr } => {
+            let c = expr_to_smt_ctx(cond, env, check_overflow, mut safety, mut call_ctx)
+            let t_safety: Vec<SafetyVc> = []
+            let e_safety: Vec<SafetyVc> = []
+            let t = expr_to_smt_ctx(then_expr, env, check_overflow, mut t_safety, mut call_ctx)
+            let e = expr_to_smt_ctx(else_expr, env, check_overflow, mut e_safety, mut call_ctx)
+            if check_overflow {
+                for sv in t_safety {
+                    safety.push(SafetyVc { label: sv.label.clone(), goal: "(=> $c ${sv.goal})" })
+                }
+                for sv in e_safety {
+                    safety.push(SafetyVc { label: sv.label.clone(), goal: "(=> (not $c) ${sv.goal})" })
+                }
+            }
+            "(ite $c $t $e)"
+        }
+        AxiomExpr.Call { callee, args } => {
+            let arg_strs: Vec<str> = []
+            for a in args {
+                arg_strs.push(expr_to_smt_ctx(a, env, check_overflow, mut safety, mut call_ctx))
+            }
+            if call_ctx.all_specs.lookup(callee) is Option.Some(callee_spec) {
+                let callee_env: Map<str, str> = Map.new<str, str>()
+                for i in 0..callee_spec.params.len() {
+                    if i < arg_strs.len() {
+                        callee_env.insert(callee_spec.params[i].name.clone(), arg_strs[i].clone())
+                    }
+                }
+                let dummy: Vec<SafetyVc> = []
+                let dummy_ctx = CallCtx { all_specs: Map.new<str, FnSpec>() }
+                // Caller must establish every callee precondition
+                for i in 0..callee_spec.preconds.len() {
+                    let pre_smt = expr_to_smt_ctx(callee_spec.preconds[i].clone(), callee_env, false, mut dummy, mut dummy_ctx)
+                    safety.push(SafetyVc { label: "call_${callee}_pre_$i", goal: pre_smt })
+                }
+                // Bind fresh symbolic return value and assume callee postconditions
+                call_ctx.counter = call_ctx.counter + 1
+                let fresh = "__call_${callee}_${call_ctx.counter}"
+                call_ctx.call_decls.push((fresh.clone(), smt_sort(callee_spec.ret_type)))
+                if callee_spec.ret_type == "i64" {
+                    call_ctx.call_assums.push(smt_i64_bounds(fresh.clone()))
+                }
+                callee_env.insert("result", fresh.clone())
+                for ens in callee_spec.postconds {
+                    let ens_smt = expr_to_smt_ctx(ens, callee_env, false, mut dummy, mut dummy_ctx)
+                    call_ctx.call_assums.push(ens_smt)
+                }
+                return fresh
+            }
+            if arg_strs.len() == 0 {
+                callee.clone()
+            } else {
+                "($callee ${std.text.join(arg_strs, " ")})"
+            }
+        }
+    }
+}
+
+/// Converts an `AxiomExpr` into an SMT-LIB2 term without call-contract expansion.
+pub fn expr_to_smt(
+    expr: AxiomExpr,
+    env: Map<str, str>,
+    check_overflow: bool,
+    mut safety: Vec<SafetyVc>,
+) -> str {
+    let ctx = CallCtx { all_specs: Map.new<str, FnSpec>() }
+    expr_to_smt_ctx(expr, env, check_overflow, mut safety, mut ctx)
+}
+
+priv struct ExecPath {
+    priv path_conds: Vec<str>
+    priv safety_vcs: Vec<SafetyVc>
+    priv call_decls: Vec<(str, str)>
+    priv call_assums: Vec<str>
+    priv return_val: Option<str>
+}
+
+priv fn exec_stmts_from(
+    stmts: Vec<AxiomStmt>,
+    idx: u64,
+    env: Map<str, str>,
+    path_conds: Vec<str>,
+    safety_vcs: Vec<SafetyVc>,
+    check_overflow: bool,
+    mut call_ctx: CallCtx,
+) -> Vec<ExecPath> {
+    if idx >= stmts.len() {
+        return [ExecPath {
+            path_conds: path_conds.clone(),
+            safety_vcs: safety_vcs.clone(),
+            call_decls: call_ctx.call_decls.clone(),
+            call_assums: call_ctx.call_assums.clone(),
+            return_val: Option.None,
+        }]
+    }
+    let stmt = stmts[idx].clone()
+    match stmt {
+        AxiomStmt.Let { name, value, .. } => {
+            let local_safety = safety_vcs.clone()
+            let val_smt = expr_to_smt_ctx(value, env, check_overflow, mut local_safety, mut call_ctx)
+            let next_env = env.clone()
+            next_env.insert(name, val_smt)
+            exec_stmts_from(stmts, idx + 1, next_env, path_conds, local_safety, check_overflow, mut call_ctx)
+        }
+        AxiomStmt.Return { value } => {
+            let local_safety = safety_vcs.clone()
+            let val_smt = expr_to_smt_ctx(value, env, check_overflow, mut local_safety, mut call_ctx)
+            [ExecPath {
+                path_conds: path_conds.clone(),
+                safety_vcs: local_safety,
+                call_decls: call_ctx.call_decls.clone(),
+                call_assums: call_ctx.call_assums.clone(),
+                return_val: Option.Some(val_smt),
+            }]
+        }
+        AxiomStmt.If { cond, then_body, else_body } => {
+            let local_safety = safety_vcs.clone()
+            let cond_smt = expr_to_smt_ctx(cond, env, check_overflow, mut local_safety, mut call_ctx)
+            let results: Vec<ExecPath> = []
+
+            let then_ctx = call_ctx.clone()
+            let then_conds = path_conds.clone()
+            then_conds.push(cond_smt.clone())
+            let then_paths = exec_stmts_from(then_body, 0, env.clone(), then_conds, local_safety.clone(), check_overflow, mut then_ctx)
+            for p in then_paths {
+                if p.return_val is Option.Some {
+                    results.push(p.clone())
+                } else {
+                    let cont_ctx = CallCtx {
+                        all_specs: call_ctx.all_specs.clone(),
+                        counter: then_ctx.counter,
+                        call_decls: p.call_decls.clone(),
+                        call_assums: p.call_assums.clone(),
+                    }
+                    for cont in exec_stmts_from(stmts, idx + 1, env.clone(), p.path_conds.clone(), p.safety_vcs.clone(), check_overflow, mut cont_ctx) {
+                        results.push(cont.clone())
+                    }
+                }
+            }
+
+            let else_ctx = call_ctx.clone()
+            let else_conds = path_conds.clone()
+            else_conds.push("(not $cond_smt)")
+            let else_paths = exec_stmts_from(else_body, 0, env.clone(), else_conds, local_safety.clone(), check_overflow, mut else_ctx)
+            for p in else_paths {
+                if p.return_val is Option.Some {
+                    results.push(p.clone())
+                } else {
+                    let cont_ctx = CallCtx {
+                        all_specs: call_ctx.all_specs.clone(),
+                        counter: else_ctx.counter,
+                        call_decls: p.call_decls.clone(),
+                        call_assums: p.call_assums.clone(),
+                    }
+                    for cont in exec_stmts_from(stmts, idx + 1, env.clone(), p.path_conds.clone(), p.safety_vcs.clone(), check_overflow, mut cont_ctx) {
+                        results.push(cont.clone())
+                    }
+                }
+            }
+            results
+        }
+    }
+}
+
+/// Result of invoking an SMT-LIB2 solver on a script.
+pub struct SmtQueryOutcome {
+    pub sat_status: str // "sat", "unsat", "unknown"
+    pub model: str
+}
+
+/// Runs an SMT-LIB2 script via external `z3` (or `AXIOM_Z3_PY` fallback when `z3` is not on PATH).
+pub fn run_smt2(smt2: str) -> SmtQueryOutcome needs { std.sys.Env, std.sys.Process } fails { AxiomError } {
+    let py_opt = std.sys.Env.var("AXIOM_Z3_PY")
+    let cmd = match py_opt {
+        Option.Some(py_exe) if py_exe != "" => {
+            let runner = "import sys, z3; s = z3.Solver(); s.from_string(sys.stdin.read()); r = s.check(); print(r); print(s.model() if r == z3.sat else '')"
+            let c = std.sys.command(py_exe)
+            std.sys.arg(mut c, "-c")
+            std.sys.arg(mut c, runner)
+            c
+        }
+        _ => {
+            let z3_bin = std.sys.Env.var("AXIOM_Z3_BIN") ?? "z3"
+            let c = std.sys.command(z3_bin)
+            std.sys.arg(mut c, "-smt2")
+            std.sys.arg(mut c, "-in")
+            c
+        }
+    }
+
+    let child = try { std.sys.spawn_stdin(cmd)? } catch {
+        std.sys.IoError { kind, path } => fail AxiomError.Solver { msg: "Failed to spawn SMT solver ($path)" }
+    }
+    let write_ok = (try std.sys.PipeChild.write_all(mut child, smt2)).is_ok()
+    let out = try { std.sys.PipeChild.close(move child)? } catch {
+        std.sys.IoError { path, .. } => fail AxiomError.Solver { msg: "Failed reading SMT solver output ($path)" }
+    }
+    if !write_ok {
+        fail AxiomError.Solver { msg: "Failed to write SMT2 to solver" }
+    }
+
+    let lines = out.stdout.trim().lines()
+    if lines.len() == 0 {
+        return SmtQueryOutcome { sat_status: "unknown", model: out.stderr.trim() }
+    }
+    let first = lines[0].trim()
+    let model_lines: Vec<str> = []
+    for i in 1..lines.len() {
+        model_lines.push(lines[i].clone())
+    }
+    let model = std.text.join(model_lines, "\n").trim()
+    if first == "unsat" || first == "sat" || first == "unknown" {
+        return SmtQueryOutcome { sat_status: first, model }
+    }
+    SmtQueryOutcome { sat_status: "unknown", model: out.stdout.trim() }
+}
+
+/// Checks validity of `(assumptions => goal)` with configurable solver timeout.
+pub fn check_validity_smt_timeout(
+    decls: Vec<(str, str)>,
+    assumptions: Vec<str>,
+    goal: str,
+    label: str,
+    timeout_ms: u64,
+    force_unknown: bool,
+) -> ObligationResult needs { std.sys.Env, std.sys.Process } fails { AxiomError } {
+    let t_str: str = ""
+    std.text.push_u64(mut t_str, timeout_ms)
+    let lines: Vec<str> = []
+    lines.push("(set-option :timeout $t_str)")
+    for d in decls {
+        let (name, sort) = d
+        lines.push("(declare-const $name $sort)")
+    }
+    for a in assumptions {
+        lines.push("(assert $a)")
+    }
+    lines.push("(assert (not $goal))")
+    let smt2 = std.text.join(lines, "\n")
+
+    if force_unknown {
+        return ObligationResult {
+            label: label.clone(),
+            status: VerifyStatus.Unknown,
+            reason: "Solver returned unknown (timeout or incomplete theory)",
+            smt2,
+        }
+    }
+
+    // For direct z3 CLI, append (check-sat) and (get-model) only when not using AXIOM_Z3_PY
+    let py_opt = std.sys.Env.var("AXIOM_Z3_PY")
+    let script = match py_opt {
+        Option.Some(py_exe) if py_exe != "" => smt2.clone()
+        _ => "$smt2\n(check-sat)\n(get-model)\n"
+    }
+
+    let outcome = run_smt2(script)?
+    if outcome.sat_status == "unsat" {
+        return ObligationResult { label: label.clone(), status: VerifyStatus.Verified, smt2 }
+    }
+    if outcome.sat_status == "sat" {
+        return ObligationResult {
+            label: label.clone(),
+            status: VerifyStatus.Refuted,
+            counterexample: outcome.model,
+            reason: "Counterexample violates $label",
+            smt2,
+        }
+    }
+    ObligationResult {
+        label: label.clone(),
+        status: VerifyStatus.Unknown,
+        reason: "Solver returned unknown: ${outcome.model}",
+        smt2,
+    }
+}
+
+/// Checks validity of `(assumptions => goal)` with default 5000ms timeout.
+pub fn check_validity_smt(
+    decls: Vec<(str, str)>,
+    assumptions: Vec<str>,
+    goal: str,
+    label: str,
+    force_unknown: bool,
+) -> ObligationResult needs { std.sys.Env, std.sys.Process } fails { AxiomError } {
+    check_validity_smt_timeout(decls, assumptions, goal, label, 5000u64, force_unknown)?
+}
+
+/// Checks satisfiability of `constraints` (used by SIS consistency checking).
+pub fn check_sat_smt(
+    decls: Vec<(str, str)>,
+    constraints: Vec<str>,
+    force_unknown: bool,
+) -> str needs { std.sys.Env, std.sys.Process } fails { AxiomError } {
+    if force_unknown { return "unknown" }
+    let lines: Vec<str> = []
+    lines.push("(set-option :timeout 5000)")
+    for d in decls {
+        let (name, sort) = d
+        lines.push("(declare-const $name $sort)")
+    }
+    for c in constraints {
+        lines.push("(assert $c)")
+    }
+    let smt2 = std.text.join(lines, "\n")
+    let py_opt = std.sys.Env.var("AXIOM_Z3_PY")
+    let script = match py_opt {
+        Option.Some(py_exe) if py_exe != "" => smt2
+        _ => "$smt2\n(check-sat)\n"
+    }
+    run_smt2(script)?.sat_status
+}
+
+/// Computes lowercase hex SHA-256 of a UTF-8 string using Blood's native `std.crypto.sha256`.
+pub fn sha256_hex(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let digest: [u8; 32] = std.crypto.sha256(bytes.view_of())
+    let hex_chars: str = "0123456789abcdef"
+    let out: str = ""
+    for i in 0..32u64 {
+        let b: u8 = digest[i]
+        let hi: u64 = (b >> 4u8).to_u64()
+        let lo: u64 = (b & 0x0fu8).to_u64()
+        out.push(hex_chars[hi..(hi + 1)].clone())
+        out.push(hex_chars[lo..(lo + 1)].clone())
+    }
+    out
+}
+
+/// Generates and verifies all VCs for `fn_ir` with explicit overflow/timeout configuration and stdlib contracts.
+pub fn verify_function_configured(
+    fn_ir: VerifiedFnIR,
+    all_specs: Map<str, FnSpec>,
+    check_overflow: bool,
+    timeout_ms: u64,
+    force_unknown: bool,
+) -> FunctionVerifyResult needs { std.sys.Env, std.sys.Process } fails { AxiomError } {
+    let merged_specs = stdlib_specs()
+    for name in all_specs.keys_view() {
+        if all_specs.lookup(name) is Option.Some(sp) {
+            merged_specs.insert(name.clone(), sp)
+        }
+    }
+
+    let decls: Vec<(str, str)> = []
+    let param_env: Map<str, str> = Map.new<str, str>()
+    let base_assumptions: Vec<str> = []
+
+    for p in fn_ir.params {
+        decls.push((p.name.clone(), smt_sort(p.type_name)))
+        param_env.insert(p.name.clone(), p.name.clone())
+        if p.type_name == "i64" {
+            base_assumptions.push(smt_i64_bounds(p.name))
+        }
+    }
+
+    let dummy_safety: Vec<SafetyVc> = []
+    let spec_pres: Vec<str> = []
+    for r in fn_ir.preconds {
+        spec_pres.push(expr_to_smt(r, param_env, false, mut dummy_safety))
+    }
+
+    let obligations: Vec<ObligationResult> = []
+
+    // 1. Check impl_preconds are not stronger than spec_preconds
+    for i in 0..fn_ir.impl_preconds.len() {
+        let impl_pre = expr_to_smt(fn_ir.impl_preconds[i].clone(), param_env, false, mut dummy_safety)
+        let assums = base_assumptions.clone()
+        for p in spec_pres { assums.push(p.clone()) }
+        obligations.push(check_validity_smt_timeout(
+            decls.clone(),
+            assums,
+            impl_pre,
+            "impl_precondition_not_stronger_$i",
+            timeout_ms,
+            force_unknown,
+        )?)
+    }
+
+    // 2. Symbolically execute body paths with call-contract composition
+    let root_ctx = CallCtx { all_specs: merged_specs }
+    let paths = exec_stmts_from(fn_ir.body, 0, param_env.clone(), [], [], check_overflow, mut root_ctx)
+    for p_idx in 0..paths.len() {
+        let path = paths[p_idx].clone()
+        let path_decls = decls.clone()
+        for cd in path.call_decls { path_decls.push(cd.clone()) }
+        let path_assums = base_assumptions.clone()
+        for sp in spec_pres { path_assums.push(sp.clone()) }
+        for pc in path.path_conds { path_assums.push(pc.clone()) }
+        for ca in path.call_assums { path_assums.push(ca.clone()) }
+
+        // 2a. Safety VCs (overflow, div-by-zero, callee preconditions)
+        for sv in path.safety_vcs {
+            obligations.push(check_validity_smt_timeout(
+                path_decls.clone(),
+                path_assums.clone(),
+                sv.goal,
+                "path${p_idx}_${sv.label}",
+                timeout_ms,
+                force_unknown,
+            )?)
+        }
+
+        // 2b. Postconditions
+        let ret_smt = path.return_val ?? "0"
+        let ens_env = param_env.clone()
+        ens_env.insert("result", ret_smt)
+        for e_idx in 0..fn_ir.postconds.len() {
+            let ens_smt = expr_to_smt(fn_ir.postconds[e_idx].clone(), ens_env, false, mut dummy_safety)
+            obligations.push(check_validity_smt_timeout(
+                path_decls.clone(),
+                path_assums.clone(),
+                ens_smt,
+                "path${p_idx}_postcondition_$e_idx",
+                timeout_ms,
+                force_unknown,
+            )?)
+        }
+    }
+
+    // Aggregate: Refuted > Unknown > Verified
+    let overall = VerifyStatus.Verified
+    for ob in obligations {
+        if ob.status == VerifyStatus.Refuted {
+            overall = VerifyStatus.Refuted
+            break
+        }
+        if ob.status == VerifyStatus.Unknown {
+            overall = VerifyStatus.Unknown
+        }
+    }
+
+    let vc_concat: str = ""
+    for ob in obligations {
+        vc_concat.push(ob.label.clone())
+        vc_concat.push("\n")
+        vc_concat.push(ob.smt2.clone())
+        vc_concat.push("\n---\n")
+    }
+
+    FunctionVerifyResult {
+        name: fn_ir.name.clone(),
+        status: overall,
+        obligations,
+        vc_hash: sha256_hex(vc_concat),
+    }
+}
+
+/// Generates and verifies all VCs for a lowered `VerifiedFnIR`, composing contracts for callees in `all_specs`.
+pub fn verify_function_with_specs(
+    fn_ir: VerifiedFnIR,
+    all_specs: Map<str, FnSpec>,
+    force_unknown: bool,
+) -> FunctionVerifyResult needs { std.sys.Env, std.sys.Process } fails { AxiomError } {
+    verify_function_configured(fn_ir, all_specs, true, 5000u64, force_unknown)?
+}
+
+/// Generates and verifies all VCs for a single standalone `VerifiedFnIR`.
+pub fn verify_function(
+    fn_ir: VerifiedFnIR,
+    force_unknown: bool,
+) -> FunctionVerifyResult needs { std.sys.Env, std.sys.Process } fails { AxiomError } {
+    verify_function_with_specs(fn_ir, Map.new<str, FnSpec>(), force_unknown)?
+}

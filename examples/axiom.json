@@ -1,0 +1,17 @@
+{
+  "verify_libraries": true,
+  "require_approval_lock": true,
+  "check_consistency": true,
+  "check_overflow": true,
+  "solver_timeout_ms": 5000,
+  "allow_effects": [
+    "Console",
+    "FileSystem",
+    "Network",
+    "Clock",
+    "Random",
+    "Process",
+    "Threading"
+  ],
+  "allow_stdlib_trust_boundaries": true
+}

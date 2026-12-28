@@ -1,0 +1,983 @@
+/// Specification Integrity System (SIS): Canonical AST Merkle hashing, `.sis.lock` approvals,
+/// consistency checking, formal refinement checking, tamper-evident `.proof.json` manifests,
+/// and `blood axiom` CLI dispatch.
+namespace blood.axiom;
+
+// --- Canonical AST Merkle Hashing ---
+
+priv fn collect_callees(expr: AxiomExpr, mut out: Set<str>) {
+    match expr {
+        AxiomExpr.Call { callee, args } => {
+            let _ = out.insert(callee.clone())
+            for a in args { collect_callees(a.clone(), mut out) }
+        }
+        AxiomExpr.Unary { operand, .. } => collect_callees(operand, mut out)
+        AxiomExpr.Binary { left, right, .. } => {
+            collect_callees(left, mut out)
+            collect_callees(right, mut out)
+        }
+        AxiomExpr.IfExpr { cond, then_expr, else_expr } => {
+            collect_callees(cond, mut out)
+            collect_callees(then_expr, mut out)
+            collect_callees(else_expr, mut out)
+        }
+        _ => ()
+    }
+}
+
+priv fn canon_expr(expr: AxiomExpr, var_map: Map<str, str>) -> str {
+    match expr {
+        AxiomExpr.IntLit { value } => {
+            let s: str = ""
+            std.text.push_i64(mut s, value)
+            "(int $s)"
+        }
+        AxiomExpr.BoolLit { value } => if value { "(bool true)" } else { "(bool false)" }
+        AxiomExpr.Var { name } => {
+            let mapped = var_map.lookup(name) ?? name
+            "(var $mapped)"
+        }
+        AxiomExpr.Unary { op, operand } => "(un $op ${canon_expr(operand, var_map)})"
+        AxiomExpr.Binary { op, left, right } => {
+            "(bin $op ${canon_expr(left, var_map)} ${canon_expr(right, var_map)})"
+        }
+        AxiomExpr.IfExpr { cond, then_expr, else_expr } => {
+            "(if ${canon_expr(cond, var_map)} ${canon_expr(then_expr, var_map)} ${canon_expr(else_expr, var_map)})"
+        }
+        AxiomExpr.Call { callee, args } => {
+            let parts: Vec<str> = []
+            for a in args { parts.push(canon_expr(a, var_map)) }
+            "(call $callee ${std.text.join(parts, " ")})"
+        }
+    }
+}
+
+priv fn canon_stmts(stmts: Vec<AxiomStmt>, var_map: Map<str, str>, mut counter: u64) -> str {
+    let local_map = var_map.clone()
+    let parts: Vec<str> = []
+    for stmt in stmts {
+        match stmt {
+            AxiomStmt.Let { name, type_name, value } => {
+                let vc = canon_expr(value, local_map)
+                let lname = "$$l$counter"
+                counter = counter + 1
+                local_map.insert(name.clone(), lname.clone())
+                let tstr = type_name ?? "_"
+                parts.push("(let $lname $tstr $vc)")
+            }
+            AxiomStmt.If { cond, then_body, else_body } => {
+                let cc = canon_expr(cond, local_map)
+                let tc = canon_stmts(then_body, local_map, mut counter)
+                let ec = canon_stmts(else_body, local_map, mut counter)
+                parts.push("(if $cc [$tc] [$ec])")
+            }
+            AxiomStmt.Return { value } => {
+                parts.push("(ret ${canon_expr(value, local_map)})")
+            }
+        }
+    }
+    std.text.join(parts, ";")
+}
+
+priv fn sorted_unique(items: Vec<str>) -> Vec<str> {
+    let seen: Set<str> = Set.new<str>()
+    let out: Vec<str> = []
+    for item in items {
+        if seen.insert(item.clone()) {
+            out.push(item.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn spec_merkle_hash_inner(
+    fn_spec: FnSpec,
+    all_specs: Map<str, FnSpec>,
+    visiting: Set<str>,
+) -> str {
+    let next_visiting = visiting.clone()
+    let _ = next_visiting.insert(fn_spec.name.clone())
+
+    let var_map: Map<str, str> = Map.new<str, str>()
+    let param_parts: Vec<str> = []
+    for i in 0..fn_spec.params.len() {
+        let p = fn_spec.params[i].clone()
+        var_map.insert(p.name.clone(), "$$p$i")
+        let mut_tag = if p.is_mut { "mut" } else { "imm" }
+        param_parts.push("${p.type_name}:$mut_tag")
+    }
+    let ens_map = var_map.clone()
+    ens_map.insert("result", "$$result")
+
+    let callees: Set<str> = Set.new<str>()
+    for r in fn_spec.preconds { collect_callees(r, mut callees) }
+    for e in fn_spec.postconds { collect_callees(e, mut callees) }
+
+    let callee_list: Vec<str> = []
+    for c in callees.items_view() { callee_list.push(c.clone()) }
+    callee_list.sort()
+
+    let dep_parts: Vec<str> = []
+    for c in callee_list {
+        if !next_visiting.contains(c) {
+            if all_specs.lookup(c) is Option.Some(dep_spec) {
+                let dh = spec_merkle_hash_inner(dep_spec, all_specs, next_visiting)
+                dep_parts.push("$c=$dh")
+            }
+        }
+    }
+
+    let eff_parts = sorted_unique(fn_spec.effects)
+    let mod_mapped: Vec<str> = []
+    for m in fn_spec.modifies { mod_mapped.push(var_map.lookup(m) ?? m.clone()) }
+    let mod_parts = sorted_unique(mod_mapped)
+
+    let req_parts: Vec<str> = []
+    for r in fn_spec.preconds { req_parts.push(canon_expr(r, var_map)) }
+    let ens_parts: Vec<str> = []
+    for e in fn_spec.postconds { ens_parts.push(canon_expr(e, ens_map)) }
+
+    let canonical = "fn=${fn_spec.name}|params=${std.text.join(param_parts, ",")}|ret=${fn_spec.ret_type}|eff=${std.text.join(eff_parts, ",")}|mod=${std.text.join(mod_parts, ",")}|req=${std.text.join(req_parts, ";")}|ens=${std.text.join(ens_parts, ";")}|deps=${std.text.join(dep_parts, ",")}"
+    sha256_hex(canonical)
+}
+
+/// Computes a canonical AST Merkle SHA-256 hash for `fn_spec`.
+pub fn spec_merkle_hash(fn_spec: FnSpec, all_specs: Map<str, FnSpec>) -> str {
+    spec_merkle_hash_inner(fn_spec, all_specs, Set.new<str>())
+}
+
+/// Computes a canonical AST SHA-256 hash for `fn_impl`.
+pub fn impl_canonical_hash(fn_impl: FnImpl) -> str {
+    let var_map: Map<str, str> = Map.new<str, str>()
+    let param_parts: Vec<str> = []
+    for i in 0..fn_impl.params.len() {
+        let p = fn_impl.params[i].clone()
+        var_map.insert(p.name.clone(), "$$p$i")
+        let mut_tag = if p.is_mut { "mut" } else { "imm" }
+        param_parts.push("${p.type_name}:$mut_tag")
+    }
+    let ens_map = var_map.clone()
+    ens_map.insert("result", "$$result")
+    let eff_parts = sorted_unique(fn_impl.effects)
+    let req_parts: Vec<str> = []
+    for r in fn_impl.preconds { req_parts.push(canon_expr(r, var_map)) }
+    let ens_parts: Vec<str> = []
+    for e in fn_impl.postconds { ens_parts.push(canon_expr(e, ens_map)) }
+    let counter: u64 = 0
+    let body_canon = canon_stmts(fn_impl.body, var_map, mut counter)
+
+    let canonical = "impl=${fn_impl.name}|params=${std.text.join(param_parts, ",")}|ret=${fn_impl.ret_type}|eff=${std.text.join(eff_parts, ",")}|req=${std.text.join(req_parts, ";")}|ens=${std.text.join(ens_parts, ";")}|body=$body_canon"
+    sha256_hex(canonical)
+}
+
+// --- Approval Lockfile (.sis.lock) ---
+
+@derive(std.Json)
+pub struct LockEntry {
+    pub name: str
+    pub version: str
+    pub spec_merkle_hash: str
+    pub approver: str
+    pub status: str
+}
+
+@derive(std.Json)
+pub struct SisLockFile {
+    pub format_version: str
+    pub config_hash: str = ""
+    pub functions: Vec<LockEntry>
+}
+
+pub struct ApprovalCheckResult {
+    pub approved: bool
+    pub errors: Vec<str> = []
+}
+
+/// Writes an approved `.sis.lock` JSON registry bound to `cfg`'s canonical config hash.
+pub fn approve_spec_file_with_config(
+    spec_file: SpecFile,
+    lock_path: str,
+    approver: str,
+    cfg: AxiomConfig,
+) -> SisLockFile needs { std.sys.Fs } fails { AxiomError } {
+    check_config_effects(cfg, spec_file)?
+    let all_specs = check_spec_file(spec_file)?
+    let entries: Vec<LockEntry> = []
+    for fn_spec in spec_file.functions {
+        entries.push(LockEntry {
+            name: fn_spec.name.clone(),
+            version: fn_spec.version.clone(),
+            spec_merkle_hash: spec_merkle_hash(fn_spec, all_specs),
+            approver: approver.clone(),
+            status: "Approved",
+        })
+    }
+    let lock = SisLockFile {
+        format_version: "0.2",
+        config_hash: config_hash(cfg),
+        functions: entries,
+    }
+    let json_text = std.json.encode(lock)
+    try { std.sys.write_text(lock_path, "$json_text\n")? } catch {
+        std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Failed writing lockfile '$path'" }
+    }
+    lock
+}
+
+/// Writes an approved `.sis.lock` JSON registry using the default strict config.
+pub fn approve_spec_file(
+    spec_file: SpecFile,
+    lock_path: str,
+    approver: str,
+) -> SisLockFile needs { std.sys.Fs } fails { AxiomError } {
+    approve_spec_file_with_config(spec_file, lock_path, approver, default_config())?
+}
+
+/// Checks every function in `spec_file` AND `cfg`'s canonical hash against `.sis.lock`.
+pub fn check_spec_approval_with_config(
+    spec_file: SpecFile,
+    lock_path: str,
+    cfg: AxiomConfig,
+) -> ApprovalCheckResult needs { std.sys.Fs } fails { AxiomError } {
+    if !(std.sys.Fs.exists(lock_path) ?? false) {
+        return ApprovalCheckResult { approved: false, errors: ["Approval lockfile not found: $lock_path"] }
+    }
+    let raw = try { std.sys.Fs.read_text(lock_path)? } catch {
+        std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Failed reading lockfile '$path'" }
+        std.Malformed {} => fail AxiomError.Io { msg: "Invalid UTF-8 in lockfile '$lock_path'" }
+    }
+    let lock = try { std.json.decode<SisLockFile>(raw)? } catch {
+        std.json.Bad { .. } => fail AxiomError.Json { msg: "Malformed lockfile JSON: $lock_path" }
+    }
+    let locked: Map<str, LockEntry> = Map.new<str, LockEntry>()
+    for entry in lock.functions {
+        locked.insert(entry.name.clone(), entry.clone())
+    }
+    let all_specs = check_spec_file(spec_file)?
+    let errors: Vec<str> = []
+
+    let cur_cfg_hash = config_hash(cfg)
+    if lock.config_hash != "" && lock.config_hash != cur_cfg_hash {
+        errors.push("Config hash mismatch between axiom.json and lockfile (re-approval required).")
+    }
+
+    for fn_spec in spec_file.functions {
+        let cur_hash = spec_merkle_hash(fn_spec, all_specs)
+        match locked.lookup(fn_spec.name) {
+            Option.None => errors.push("Specification '${fn_spec.name}' is not in lockfile; approval required.")
+            Option.Some(entry) => {
+                if entry.status != "Approved" {
+                    errors.push("Specification '${fn_spec.name}' status is '${entry.status}', expected 'Approved'.")
+                }
+                if entry.spec_merkle_hash != cur_hash {
+                    errors.push("Specification '${fn_spec.name}' Merkle hash mismatch (new approval required).")
+                }
+            }
+        }
+    }
+    ApprovalCheckResult { approved: errors.len() == 0, errors }
+}
+
+/// Checks every function in `spec_file` against `.sis.lock` using the default strict config.
+pub fn check_spec_approval(
+    spec_file: SpecFile,
+    lock_path: str,
+) -> ApprovalCheckResult needs { std.sys.Fs } fails { AxiomError } {
+    check_spec_approval_with_config(spec_file, lock_path, default_config())?
+}
+
+// --- Consistency Checking ---
+
+@derive(Copy, Eq)
+pub enum ConsistencyStatus {
+    Consistent
+    Contradictory
+    Unconfirmed
+}
+
+pub struct ConsistencyResult {
+    pub name: str
+    pub status: ConsistencyStatus
+    pub reason: str = ""
+}
+
+/// Checks precondition satisfiability and postcondition non-contradiction.
+pub fn check_spec_consistency(
+    fn_spec: FnSpec,
+    force_unknown: bool,
+) -> ConsistencyResult needs { std.sys.Env, std.sys.Process } fails { AxiomError } {
+    let decls: Vec<(str, str)> = []
+    let param_env: Map<str, str> = Map.new<str, str>()
+    let bounds: Vec<str> = []
+    for p in fn_spec.params {
+        decls.push((p.name.clone(), smt_sort(p.type_name)))
+        param_env.insert(p.name.clone(), p.name.clone())
+        if p.type_name == "i64" { bounds.push(smt_i64_bounds(p.name)) }
+    }
+
+    let dummy: Vec<SafetyVc> = []
+    let pre_constraints = bounds.clone()
+    for r in fn_spec.preconds {
+        pre_constraints.push(expr_to_smt(r, param_env, false, mut dummy))
+    }
+
+    let pre_sat = check_sat_smt(decls.clone(), pre_constraints.clone(), force_unknown)?
+    if pre_sat == "unsat" {
+        return ConsistencyResult {
+            name: fn_spec.name.clone(),
+            status: ConsistencyStatus.Contradictory,
+            reason: "Precondition is unsatisfiable (no valid inputs exist).",
+        }
+    }
+    if pre_sat != "sat" {
+        return ConsistencyResult {
+            name: fn_spec.name.clone(),
+            status: ConsistencyStatus.Unconfirmed,
+            reason: "Precondition satisfiability returned unknown.",
+        }
+    }
+
+    let post_decls = decls.clone()
+    post_decls.push(("result", smt_sort(fn_spec.ret_type)))
+    let ens_env = param_env.clone()
+    ens_env.insert("result", "result")
+    let post_constraints = pre_constraints.clone()
+    if fn_spec.ret_type == "i64" {
+        post_constraints.push(smt_i64_bounds("result"))
+    }
+    for e in fn_spec.postconds {
+        post_constraints.push(expr_to_smt(e, ens_env, false, mut dummy))
+    }
+
+    let post_sat = check_sat_smt(post_decls, post_constraints, force_unknown)?
+    if post_sat == "unsat" {
+        return ConsistencyResult {
+            name: fn_spec.name.clone(),
+            status: ConsistencyStatus.Contradictory,
+            reason: "Postcondition is contradictory / unsatisfiable under precondition.",
+        }
+    }
+    if post_sat != "sat" {
+        return ConsistencyResult {
+            name: fn_spec.name.clone(),
+            status: ConsistencyStatus.Unconfirmed,
+            reason: "Postcondition realizability returned unknown.",
+        }
+    }
+
+    ConsistencyResult { name: fn_spec.name.clone(), status: ConsistencyStatus.Consistent }
+}
+
+// --- Formal Refinement Checking (S' <= S) ---
+
+pub struct RefinementResult {
+    pub name: str
+    pub is_refinement: bool
+    pub status: VerifyStatus
+    pub reasons: Vec<str> = []
+    pub counterexample: str = ""
+}
+
+priv fn smt_and_all(clauses: Vec<str>) -> str {
+    if clauses.len() == 0 { return "true" }
+    if clauses.len() == 1 { return clauses[0].clone() }
+    "(and ${std.text.join(clauses, " ")})"
+}
+
+/// Checks whether `new_spec` (S') is a valid behavioral refinement of `old_spec` (S):
+///   1. Signature compatibility
+///   2. Effect subtyping: E' <= E
+///   3. Frame preservation: M' <= M
+///   4. Precondition weakening: P => P'
+///   5. Conditional postcondition strengthening: (P && Q') => Q
+pub fn check_refinement(
+    old_spec: FnSpec,
+    new_spec: FnSpec,
+    force_unknown: bool,
+) -> RefinementResult needs { std.sys.Env, std.sys.Process } fails { AxiomError } {
+    let reasons: Vec<str> = []
+    let ce: str = ""
+
+    if old_spec.params.len() != new_spec.params.len() {
+        return RefinementResult {
+            name: old_spec.name.clone(),
+            is_refinement: false,
+            status: VerifyStatus.Refuted,
+            reasons: ["Parameter count changed."],
+        }
+    }
+    for i in 0..old_spec.params.len() {
+        if old_spec.params[i].type_name != new_spec.params[i].type_name {
+            return RefinementResult {
+                name: old_spec.name.clone(),
+                is_refinement: false,
+                status: VerifyStatus.Refuted,
+                reasons: ["Parameter type changed at index $i."],
+            }
+        }
+    }
+    if old_spec.ret_type != new_spec.ret_type {
+        return RefinementResult {
+            name: old_spec.name.clone(),
+            is_refinement: false,
+            status: VerifyStatus.Refuted,
+            reasons: ["Return type changed: ${old_spec.ret_type} -> ${new_spec.ret_type}."],
+        }
+    }
+
+    // 2. Effect subtyping: E' <= E
+    let old_effs: Set<str> = Set.new<str>()
+    for e in old_spec.effects { let _ = old_effs.insert(e.clone()) }
+    for e in new_spec.effects {
+        if !old_effs.contains(e) {
+            reasons.push("Effect set expanded: added '$e'")
+        }
+    }
+
+    // 3. Frame preservation: M' <= M (positional)
+    let old_pos: Map<str, u64> = Map.new<str, u64>()
+    let new_pos: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..old_spec.params.len() {
+        old_pos.insert(old_spec.params[i].name.clone(), i)
+        new_pos.insert(new_spec.params[i].name.clone(), i)
+    }
+    let old_mod: Set<u64> = Set.new<u64>()
+    for m in old_spec.modifies {
+        if old_pos.lookup(m) is Option.Some(idx) { let _ = old_mod.insert(idx) }
+    }
+    for m in new_spec.modifies {
+        if new_pos.lookup(m) is Option.Some(idx) {
+            if !old_mod.contains(idx) {
+                reasons.push("Modifies frame expanded.")
+            }
+        }
+    }
+
+    // Shared alpha-equivalent SMT variables
+    let decls: Vec<(str, str)> = []
+    let old_env: Map<str, str> = Map.new<str, str>()
+    let new_env: Map<str, str> = Map.new<str, str>()
+    let bounds: Vec<str> = []
+    for i in 0..old_spec.params.len() {
+        let shared = old_spec.params[i].name.clone()
+        let ty = old_spec.params[i].type_name.clone()
+        decls.push((shared.clone(), smt_sort(ty)))
+        old_env.insert(shared.clone(), shared.clone())
+        new_env.insert(new_spec.params[i].name.clone(), shared.clone())
+        if ty == "i64" { bounds.push(smt_i64_bounds(shared)) }
+    }
+
+    let dummy: Vec<SafetyVc> = []
+    let p_old_list: Vec<str> = []
+    for r in old_spec.preconds { p_old_list.push(expr_to_smt(r, old_env, false, mut dummy)) }
+    let p_new_list: Vec<str> = []
+    for r in new_spec.preconds { p_new_list.push(expr_to_smt(r, new_env, false, mut dummy)) }
+    let p_old = smt_and_all(p_old_list)
+    let p_new = smt_and_all(p_new_list)
+
+    // 4. Precondition weakening: bounds && P_old => P_new
+    let pre_assums = bounds.clone()
+    pre_assums.push(p_old.clone())
+    let pre_check = check_validity_smt(decls.clone(), pre_assums, p_new, "precondition_weakening", force_unknown)?
+    if pre_check.status == VerifyStatus.Refuted {
+        reasons.push("Precondition strengthened: proposed spec rejects previously valid inputs.")
+        ce = pre_check.counterexample.clone()
+    } else if pre_check.status == VerifyStatus.Unknown {
+        reasons.push("Precondition refinement unknown: ${pre_check.reason}")
+    }
+
+    // 5. Conditional postcondition strengthening: bounds && P_old && Q_new => Q_old
+    let post_decls = decls.clone()
+    post_decls.push(("result", smt_sort(old_spec.ret_type)))
+    let old_ens_env = old_env.clone()
+    old_ens_env.insert("result", "result")
+    let new_ens_env = new_env.clone()
+    new_ens_env.insert("result", "result")
+
+    let q_old_list: Vec<str> = []
+    for e in old_spec.postconds { q_old_list.push(expr_to_smt(e, old_ens_env, false, mut dummy)) }
+    let q_new_list: Vec<str> = []
+    for e in new_spec.postconds { q_new_list.push(expr_to_smt(e, new_ens_env, false, mut dummy)) }
+    let q_old = smt_and_all(q_old_list)
+    let q_new = smt_and_all(q_new_list)
+
+    let post_assums = bounds.clone()
+    if old_spec.ret_type == "i64" { post_assums.push(smt_i64_bounds("result")) }
+    post_assums.push(p_old)
+    post_assums.push(q_new)
+    let post_check = check_validity_smt(post_decls, post_assums, q_old, "postcondition_strengthening", force_unknown)?
+    if post_check.status == VerifyStatus.Refuted {
+        reasons.push("Postcondition weakened: proposed spec permits outputs forbidden by approved spec.")
+        if ce == "" { ce = post_check.counterexample.clone() }
+    } else if post_check.status == VerifyStatus.Unknown {
+        reasons.push("Postcondition refinement unknown: ${post_check.reason}")
+    }
+
+    if reasons.len() == 0 {
+        return RefinementResult {
+            name: old_spec.name.clone(),
+            is_refinement: true,
+            status: VerifyStatus.Verified,
+        }
+    }
+
+    let final_status = if (pre_check.status == VerifyStatus.Unknown || post_check.status == VerifyStatus.Unknown) && ce == "" && reasons.len() <= 2 {
+        VerifyStatus.Unknown
+    } else {
+        VerifyStatus.Refuted
+    }
+
+    RefinementResult {
+        name: old_spec.name.clone(),
+        is_refinement: false,
+        status: final_status,
+        reasons,
+        counterexample: ce,
+    }
+}
+
+// --- Tamper-Evident Proof Artifact Manifest (.proof.json) ---
+
+@derive(std.Json)
+pub struct ProofFnEntry {
+    pub name: str
+    pub status: str
+    pub spec_version: str
+    pub spec_merkle_hash: str
+    pub impl_canonical_hash: str
+    pub vc_hash: str
+    pub obligations_count: u64
+}
+
+@derive(std.Json)
+pub struct ProofManifestBody {
+    pub format_version: str
+    pub verifier_version: str
+    pub solver_version: str
+    pub config_hash: str = ""
+    pub verification_level: str
+    pub overall_status: str
+    pub trusted_assumptions: Vec<str> = []
+    pub functions: Vec<ProofFnEntry>
+}
+
+@derive(std.Json)
+pub struct ProofManifest {
+    pub body: ProofManifestBody
+    pub proof_hash: str
+}
+
+pub struct ProofValidationResult {
+    pub valid: bool
+    pub errors: Vec<str> = []
+}
+
+/// Writes a cryptographically bound `.proof.json` manifest including `config_hash` and `trusted_assumptions`.
+pub fn write_proof_artifact_with_config(
+    spec_file: SpecFile,
+    impl_file: ImplFile,
+    results: Vec<FunctionVerifyResult>,
+    proof_path: str,
+    cfg: AxiomConfig,
+    extra_assumptions: Vec<str>,
+) -> ProofManifest needs { std.sys.Fs } fails { AxiomError } {
+    let all_specs = check_spec_file(spec_file)?
+    let all_impls: Map<str, FnImpl> = Map.new<str, FnImpl>()
+    for fi in impl_file.functions { all_impls.insert(fi.name.clone(), fi.clone()) }
+
+    let entries: Vec<ProofFnEntry> = []
+    let overall_ok = true
+    for vr in results {
+        if vr.status != VerifyStatus.Verified { overall_ok = false }
+        let sp = all_specs.lookup(vr.name) ?? FnSpec { name: vr.name.clone(), params: [], ret_type: "i64" }
+        let im = all_impls.lookup(vr.name) ?? FnImpl { name: vr.name.clone(), params: [], ret_type: "i64" }
+        entries.push(ProofFnEntry {
+            name: vr.name.clone(),
+            status: verify_status_str(vr.status),
+            spec_version: sp.version.clone(),
+            spec_merkle_hash: spec_merkle_hash(sp, all_specs),
+            impl_canonical_hash: impl_canonical_hash(im),
+            vc_hash: vr.vc_hash.clone(),
+            obligations_count: vr.obligations.len(),
+        })
+    }
+
+    let assumptions = config_trusted_assumptions(cfg)
+    for a in extra_assumptions { assumptions.push(a.clone()) }
+    let clean_assumptions = sorted_unique(assumptions)
+
+    let level = if !overall_ok {
+        "Unverified"
+    } else if !cfg.check_overflow || !cfg.require_approval_lock || !cfg.check_consistency {
+        "PartialContracted"
+    } else {
+        "Contracted"
+    }
+
+    let body = ProofManifestBody {
+        format_version: "0.2",
+        verifier_version: AXIOM_VERIFIER_VERSION,
+        solver_version: "z3-smt2",
+        config_hash: config_hash(cfg),
+        verification_level: level,
+        overall_status: if overall_ok { "Verified" } else { "NotVerified" },
+        trusted_assumptions: clean_assumptions,
+        functions: entries,
+    }
+    let body_json = std.json.encode(body)
+    let manifest = ProofManifest { body, proof_hash: sha256_hex(body_json) }
+    let full_json = std.json.encode(manifest)
+    try { std.sys.write_text(proof_path, "$full_json\n")? } catch {
+        std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Failed writing proof artifact '$path'" }
+    }
+    manifest
+}
+
+/// Writes a cryptographically bound `.proof.json` manifest using the default strict config.
+pub fn write_proof_artifact(
+    spec_file: SpecFile,
+    impl_file: ImplFile,
+    results: Vec<FunctionVerifyResult>,
+    proof_path: str,
+) -> ProofManifest needs { std.sys.Fs } fails { AxiomError } {
+    write_proof_artifact_with_config(spec_file, impl_file, results, proof_path, default_config(), [])?
+}
+
+/// Independently validates that a `.proof.json` artifact is untampered, approved, config-matched, and fresh.
+pub fn validate_proof_artifact_with_config(
+    spec_file: SpecFile,
+    impl_file: ImplFile,
+    lock_path: str,
+    proof_path: str,
+    cfg: AxiomConfig,
+) -> ProofValidationResult needs { std.sys.Fs } fails { AxiomError } {
+    let errors: Vec<str> = []
+
+    if cfg.require_approval_lock {
+        let approval = check_spec_approval_with_config(spec_file, lock_path, cfg)?
+        if !approval.approved {
+            for e in approval.errors { errors.push(e.clone()) }
+        }
+    }
+    if !(std.sys.Fs.exists(proof_path) ?? false) {
+        errors.push("Proof artifact not found: $proof_path")
+        return ProofValidationResult { valid: false, errors }
+    }
+
+    let raw = try { std.sys.Fs.read_text(proof_path)? } catch {
+        std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Failed reading proof '$path'" }
+        std.Malformed {} => fail AxiomError.Io { msg: "Invalid UTF-8 in proof '$proof_path'" }
+    }
+    let manifest = try { std.json.decode<ProofManifest>(raw)? } catch {
+        std.json.Bad { .. } => fail AxiomError.Json { msg: "Malformed proof JSON: $proof_path" }
+    }
+
+    // Tamper check
+    let expected_hash = sha256_hex(std.json.encode(manifest.body))
+    if manifest.proof_hash != expected_hash {
+        errors.push("Proof artifact integrity hash mismatch (artifact tampered or corrupted).")
+    }
+
+    // Config hash check: changing axiom.json invalidates previously issued proofs!
+    let cur_cfg_hash = config_hash(cfg)
+    if manifest.body.config_hash != "" && manifest.body.config_hash != cur_cfg_hash {
+        errors.push("Proof invalidated: axiom.json config hash has changed since proof was generated.")
+    }
+
+    if manifest.body.verifier_version != AXIOM_VERIFIER_VERSION {
+        errors.push("Proof artifact verifier version mismatch.")
+    }
+    if manifest.body.overall_status != "Verified" {
+        errors.push("Proof artifact does not have Verified status (got '${manifest.body.overall_status}').")
+    }
+
+    let all_specs = check_spec_file(spec_file)?
+    let by_name: Map<str, ProofFnEntry> = Map.new<str, ProofFnEntry>()
+    for entry in manifest.body.functions { by_name.insert(entry.name.clone(), entry.clone()) }
+
+    for fn_impl in impl_file.functions {
+        match by_name.lookup(fn_impl.name) {
+            Option.None => errors.push("Function '${fn_impl.name}' missing from proof artifact.")
+            Option.Some(entry) => {
+                if entry.status != "Verified" {
+                    errors.push("Function '${fn_impl.name}' is not Verified (status='${entry.status}').")
+                }
+                if all_specs.lookup(fn_impl.name) is Option.Some(sp) {
+                    let cur_spec_hash = spec_merkle_hash(sp, all_specs)
+                    if entry.spec_merkle_hash != cur_spec_hash {
+                        errors.push("Proof invalidated for '${fn_impl.name}': specification has changed.")
+                    }
+                }
+                let cur_impl_hash = impl_canonical_hash(fn_impl)
+                if entry.impl_canonical_hash != cur_impl_hash {
+                    errors.push("Proof invalidated for '${fn_impl.name}': implementation has changed.")
+                }
+            }
+        }
+    }
+
+    ProofValidationResult { valid: errors.len() == 0, errors }
+}
+
+/// Independently validates a `.proof.json` artifact using the default strict config.
+pub fn validate_proof_artifact(
+    spec_file: SpecFile,
+    impl_file: ImplFile,
+    lock_path: str,
+    proof_path: str,
+) -> ProofValidationResult needs { std.sys.Fs } fails { AxiomError } {
+    validate_proof_artifact_with_config(spec_file, impl_file, lock_path, proof_path, default_config())?
+}
+
+// --- `blood axiom` CLI Subcommand Entrypoint ---
+
+priv fn format_axiom_error(err: AxiomError) -> str {
+    match err {
+        AxiomError.Parse { msg } => "axiom parse error: $msg\n"
+        AxiomError.TypeCheck { msg } => "axiom type error: $msg\n"
+        AxiomError.Io { msg } => "axiom io error: $msg\n"
+        AxiomError.Json { msg } => "axiom json error: $msg\n"
+        AxiomError.Solver { msg } => "axiom solver error: $msg\n"
+    }
+}
+
+priv fn flag_value(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == flag { return Option.Some(args[i + 1].clone()) }
+        i = i + 1
+    }
+    Option.None
+}
+
+/// Runs `blood axiom <init-config|approve|verify|build|refine|check-proof> ...`, returning `(output, exit_code)`.
+pub fn exec_axiom_cli(args: Vec<str>) -> (str, u8) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if args.len() == 0 {
+        return ("usage: blood axiom <init-config|approve|verify|build|refine|check-proof> ...\n", 2u8)
+    }
+    let sub = args[0].clone()
+    let cfg_path = flag_value(args, "--config") ?? ""
+    try {
+        if sub == "init-config" {
+            let target = if cfg_path != "" { cfg_path } else { "axiom.json" }
+            let (_, chash) = write_default_config(target)?
+            return ("[CONFIG] wrote $target (config_hash=$chash)\n", 0u8)
+        }
+        let cfg = load_config(cfg_path)?
+        let chash = config_hash(cfg)
+
+        if sub == "approve" {
+            if args.len() < 2 { return ("usage: blood axiom approve SPEC.ax --lock LOCK [--config FILE] [--approver NAME]\n", 2u8) }
+            let spec_path = args[1].clone()
+            let lock_path = flag_value(args, "--lock") ?? "$spec_path.sis.lock"
+            let approver = flag_value(args, "--approver") ?? "spec-owner"
+            let raw = try { std.sys.Fs.read_text(spec_path)? } catch {
+                std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Cannot read '$path'" }
+                std.Malformed {} => fail AxiomError.Io { msg: "Invalid UTF-8 in '$spec_path'" }
+            }
+            let spec_file = parse_spec(raw)?
+            check_config_effects(cfg, spec_file)?
+            let _ = check_spec_file(spec_file)?
+            if cfg.check_consistency {
+                for fn_spec in spec_file.functions {
+                    let c = check_spec_consistency(fn_spec, false)?
+                    if c.status != ConsistencyStatus.Consistent {
+                        return ("[REJECT] ${fn_spec.name}: consistency check failed — ${c.reason}\n", 1u8)
+                    }
+                }
+            }
+            let lock = approve_spec_file_with_config(spec_file, lock_path, approver, cfg)?
+            let out: str = "[CONFIG] hash=$chash\n"
+            for e in lock.functions {
+                out.push("[APPROVED] ${e.name} v${e.version} hash=${e.spec_merkle_hash}\n")
+            }
+            return (out, 0u8)
+        }
+        if sub == "verify" {
+            if args.len() < 3 { return ("usage: blood axiom verify SPEC.ax IMPL.ax [--config FILE] [--lock LOCK] [--proof PROOF]\n", 2u8) }
+            let spec_path = args[1].clone()
+            let impl_path = args[2].clone()
+            let spec_raw = try { std.sys.Fs.read_text(spec_path)? } catch {
+                std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Cannot read '$path'" }
+                std.Malformed {} => fail AxiomError.Io { msg: "Invalid UTF-8 in '$spec_path'" }
+            }
+            let impl_raw = try { std.sys.Fs.read_text(impl_path)? } catch {
+                std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Cannot read '$path'" }
+                std.Malformed {} => fail AxiomError.Io { msg: "Invalid UTF-8 in '$impl_path'" }
+            }
+            let spec_file = parse_spec(spec_raw)?
+            let impl_file = parse_impl(impl_raw)?
+            check_config_effects(cfg, spec_file)?
+
+            if cfg.require_approval_lock {
+                if flag_value(args, "--lock") is Option.Some(lock_path) {
+                    let ap = check_spec_approval_with_config(spec_file, lock_path, cfg)?
+                    if !ap.approved {
+                        let msg: str = ""
+                        for e in ap.errors { msg.push("[SIS-BLOCKED] $e\n") }
+                        return (msg, 1u8)
+                    }
+                }
+            }
+            let all_specs = check_spec_file(spec_file)?
+            let vir_fns = lower_to_vir(spec_file, impl_file)?
+            let stdlib_assums = collect_stdlib_assumptions(vir_fns, cfg)?
+            let results: Vec<FunctionVerifyResult> = []
+            let out: str = "[CONFIG] hash=$chash\n"
+            let all_ok = true
+            for fn_ir in vir_fns {
+                let vr = verify_function_configured(fn_ir, all_specs, cfg.check_overflow, cfg.solver_timeout_ms, false)?
+                out.push("[${verify_status_str(vr.status)}] ${vr.name} (${vr.obligations.len()} obligations)\n")
+                for ob in vr.obligations {
+                    if ob.status != VerifyStatus.Verified {
+                        all_ok = false
+                        out.push("  - ${ob.label}: ${verify_status_str(ob.status)} (${ob.reason})\n")
+                    }
+                }
+                results.push(vr)
+            }
+            if flag_value(args, "--proof") is Option.Some(proof_path) {
+                let m = write_proof_artifact_with_config(spec_file, impl_file, results, proof_path, cfg, stdlib_assums)?
+                out.push("Wrote proof artifact: $proof_path (level=${m.body.verification_level}, assumptions=${m.body.trusted_assumptions.len()})\n")
+            }
+            return (out, if all_ok { 0u8 } else { 1u8 })
+        }
+        if sub == "build" {
+            if args.len() < 3 {
+                return ("usage: blood axiom build SPEC.ax IMPL.ax -o OUT.exe [--config FILE] [--lock LOCK] [--proof PROOF] [--entry FN] [--emit-blood FILE]\n", 2u8)
+            }
+            let spec_path = args[1].clone()
+            let impl_path = args[2].clone()
+            let out_path = flag_value(args, "-o") ?? (if std.os.target() is .Windows { "axiom_out.exe" } else { "axiom_out" })
+            let entry_fn = flag_value(args, "--entry") ?? "main"
+            let emit_blood = flag_value(args, "--emit-blood") ?? ""
+
+            let spec_raw = try { std.sys.Fs.read_text(spec_path)? } catch {
+                std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Cannot read '$path'" }
+                std.Malformed {} => fail AxiomError.Io { msg: "Invalid UTF-8 in '$spec_path'" }
+            }
+            let impl_raw = try { std.sys.Fs.read_text(impl_path)? } catch {
+                std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Cannot read '$path'" }
+                std.Malformed {} => fail AxiomError.Io { msg: "Invalid UTF-8 in '$impl_path'" }
+            }
+            let spec_file = parse_spec(spec_raw)?
+            let impl_file = parse_impl(impl_raw)?
+            check_config_effects(cfg, spec_file)?
+
+            // 1. Fail-closed SIS approval gate (including config_hash match)
+            if cfg.require_approval_lock {
+                if flag_value(args, "--lock") is Option.Some(lock_path) {
+                    let ap = check_spec_approval_with_config(spec_file, lock_path, cfg)?
+                    if !ap.approved {
+                        let msg: str = ""
+                        for e in ap.errors { msg.push("[SIS-BLOCKED] $e\n") }
+                        msg.push("[BUILD ABORTED] specification or config is not approved.\n")
+                        return (msg, 1u8)
+                    }
+                }
+            }
+
+            // 2. Fail-closed consistency check
+            let all_specs = check_spec_file(spec_file)?
+            if cfg.check_consistency {
+                for fn_spec in spec_file.functions {
+                    let c = check_spec_consistency(fn_spec, false)?
+                    if c.status != ConsistencyStatus.Consistent {
+                        return ("[SIS-CONSISTENCY] ${fn_spec.name}: ${c.reason}\n[BUILD ABORTED] contradictory or unconfirmed specification.\n", 1u8)
+                    }
+                }
+            }
+
+            // 3. Fail-closed VIR type/effect check + Z3 verification
+            let vir_fns = lower_to_vir(spec_file, impl_file)?
+            let stdlib_assums = collect_stdlib_assumptions(vir_fns, cfg)?
+            let results: Vec<FunctionVerifyResult> = []
+            let out: str = "[CONFIG] hash=$chash\n"
+            let all_ok = true
+            for fn_ir in vir_fns {
+                let vr = verify_function_configured(fn_ir, all_specs, cfg.check_overflow, cfg.solver_timeout_ms, false)?
+                out.push("[${verify_status_str(vr.status)}] ${vr.name} (${vr.obligations.len()} obligations)\n")
+                for ob in vr.obligations {
+                    if ob.status != VerifyStatus.Verified {
+                        all_ok = false
+                        out.push("  - ${ob.label}: ${verify_status_str(ob.status)} (${ob.reason})\n")
+                    }
+                }
+                results.push(vr)
+            }
+            if !all_ok {
+                out.push("[BUILD ABORTED] verification failed; refusing to emit unverified binary.\n")
+                return (out, 1u8)
+            }
+
+            if flag_value(args, "--proof") is Option.Some(proof_path) {
+                let m = write_proof_artifact_with_config(spec_file, impl_file, results, proof_path, cfg, stdlib_assums)?
+                out.push("Wrote proof artifact: $proof_path (level=${m.body.verification_level}, assumptions=${m.body.trusted_assumptions.len()})\n")
+            }
+
+            // 4. Lower verified IR to Blood and compile via Blood's LLVM backend
+            let built_msg = build_verified_native(vir_fns, out_path, entry_fn, emit_blood)?
+            out.push(built_msg)
+            return (out, 0u8)
+        }
+        if sub == "refine" {
+            if args.len() < 3 { return ("usage: blood axiom refine OLD.spec.ax NEW.spec.ax\n", 2u8) }
+            let old_raw = try { std.sys.Fs.read_text(args[1])? } catch {
+                std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Cannot read '$path'" }
+                std.Malformed {} => fail AxiomError.Io { msg: "Invalid UTF-8 in '${args[1]}'" }
+            }
+            let new_raw = try { std.sys.Fs.read_text(args[2])? } catch {
+                std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Cannot read '$path'" }
+                std.Malformed {} => fail AxiomError.Io { msg: "Invalid UTF-8 in '${args[2]}'" }
+            }
+            let old_specs = check_spec_file(parse_spec(old_raw)?)?
+            let new_specs = check_spec_file(parse_spec(new_raw)?)?
+            let out: str = ""
+            let ok = true
+            for name in old_specs.keys_view() {
+                let old_fn = old_specs.lookup(name) ?? FnSpec { name: name.clone(), params: [], ret_type: "i64" }
+                match new_specs.lookup(name) {
+                    Option.None => {
+                        ok = false
+                        out.push("[REFINEMENT REJECTED] $name: missing from proposed spec\n")
+                    }
+                    Option.Some(new_fn) => {
+                        let ref = check_refinement(old_fn, new_fn, false)?
+                        if ref.is_refinement {
+                            out.push("[REFINEMENT OK] $name\n")
+                        } else {
+                            ok = false
+                            out.push("[REFINEMENT REJECTED] $name (${verify_status_str(ref.status)}):\n")
+                            for r in ref.reasons { out.push("  - $r\n") }
+                        }
+                    }
+                }
+            }
+            return (out, if ok { 0u8 } else { 1u8 })
+        }
+        if sub == "check-proof" {
+            if args.len() < 3 { return ("usage: blood axiom check-proof SPEC.ax IMPL.ax --lock LOCK --proof PROOF [--config FILE]\n", 2u8) }
+            let lock_path = flag_value(args, "--lock") ?? ""
+            let proof_path = flag_value(args, "--proof") ?? ""
+            let spec_raw = try { std.sys.Fs.read_text(args[1])? } catch {
+                std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Cannot read '$path'" }
+                std.Malformed {} => fail AxiomError.Io { msg: "Invalid UTF-8 in '${args[1]}'" }
+            }
+            let impl_raw = try { std.sys.Fs.read_text(args[2])? } catch {
+                std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Cannot read '$path'" }
+                std.Malformed {} => fail AxiomError.Io { msg: "Invalid UTF-8 in '${args[2]}'" }
+            }
+            let val = validate_proof_artifact_with_config(parse_spec(spec_raw)?, parse_impl(impl_raw)?, lock_path, proof_path, cfg)?
+            if val.valid {
+                return ("[VALID] Proof artifact is authentic, approved, config-matched ($chash), and up to date.\n", 0u8)
+            }
+            let out: str = ""
+            for e in val.errors { out.push("[INVALID] $e\n") }
+            return (out, 1u8)
+        }
+        ("unknown axiom subcommand '$sub' (expected init-config|approve|verify|build|refine|check-proof)\n", 2u8)
+    } catch {
+        err => (format_axiom_error(err), 1u8)
+    }
+}

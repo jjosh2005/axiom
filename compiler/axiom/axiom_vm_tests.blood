@@ -1,0 +1,167 @@
+/// Pure-Blood VM-executable tests for `compiler/axiom/` (parser, VIR, effect subtyping,
+/// SMT-LIB2 VC generation, canonical AST Merkle SHA-256 hashing, `.sis.lock`, `.proof.json`,
+/// tamper detection, proof invalidation, and `force_unknown`).
+namespace blood.axiom;
+
+test "axiom vm: parser, VIR, and effect subtyping" {
+    let spec = parse_spec("""
+spec fn compute(x: i64) -> i64
+    version "1.0"
+    needs { Clock }
+    requires { x >= 0 && x < i64::MAX }
+    ensures { result == x + 1 }
+""")?
+    let ok_impl = parse_impl("""
+fn compute(x: i64) -> i64
+    needs { Clock }
+{
+    return x + 1
+}
+""")?
+    let vir = lower_to_vir(spec, ok_impl)?
+    assert vir.len() == 1
+    assert vir[0].name == "compute"
+    assert vir[0].preconds.len() == 1
+    assert vir[0].postconds.len() == 1
+
+    // Expanded effect set in impl must be rejected by VIR
+    let bad_impl = parse_impl("""
+fn compute(x: i64) -> i64
+    needs { Clock, Network }
+{
+    return x + 1
+}
+""")?
+    let rejected = try { let _ = lower_to_vir(spec, bad_impl)?; false } catch {
+        AxiomError.TypeCheck { .. } => true
+        _ => false
+    }
+    assert rejected
+}
+
+test "axiom vm: canonical AST Merkle SHA-256 is alpha-invariant and change-sensitive" {
+    let spec1 = parse_spec("""
+spec fn add_pos(a: i64, b: i64) -> i64
+    requires { a > 0 && b > 0 }
+    ensures { result == a + b }
+""")?
+    let spec_alpha = parse_spec("""
+// comment and renamed params keep exact same Merkle hash
+spec fn add_pos(x: i64, y: i64) -> i64
+    requires { x > 0 && y > 0 }
+    ensures { result == x + y }
+""")?
+    let spec_changed = parse_spec("""
+spec fn add_pos(a: i64, b: i64) -> i64
+    requires { a >= 0 && b > 0 }
+    ensures { result == a + b }
+""")?
+    let h1 = spec_merkle_hash(spec1.functions[0].clone(), check_spec_file(spec1)?)
+    let h_alpha = spec_merkle_hash(spec_alpha.functions[0].clone(), check_spec_file(spec_alpha)?)
+    let h_changed = spec_merkle_hash(spec_changed.functions[0].clone(), check_spec_file(spec_changed)?)
+
+    assert h1.len() == 64
+    assert h1 == h_alpha
+    assert h1 != h_changed
+}
+
+test "axiom vm: SMT-LIB2 VC generation with checked overflow and div-by-zero" {
+    let spec = parse_spec("""
+spec fn safe_div(a: i64, b: i64) -> i64
+    requires { b != 0 && !(a == i64::MIN && b == -1) }
+    ensures { result == a / b }
+""")?
+    let impl_f = parse_impl("""
+fn safe_div(a: i64, b: i64) -> i64 {
+    return a / b
+}
+""")?
+    let vir = lower_to_vir(spec, impl_f)?
+    let env: Map<str, str> = Map.new<str, str>()
+    env.insert("a", "a")
+    env.insert("b", "b")
+    let safety: Vec<SafetyVc> = []
+    let ret_expr = match vir[0].body[0].clone() {
+        AxiomStmt.Return { value } => expr_to_smt(value, env, true, mut safety)
+        _ => ""
+    }
+    assert ret_expr == "(div a b)"
+    assert safety.len() == 2
+    assert safety[0].label == "div_by_zero"
+    assert safety[1].label == "div_overflow"
+}
+
+test "axiom vm: SIS lockfile JSON, proof manifest integrity, invalidation, and unknown rejection" {
+    let spec_v1 = parse_spec("""
+spec fn dbl(x: i64) -> i64
+    version "1.0"
+    requires { x >= 0 && x <= 1000 }
+    ensures { result == x + x }
+""")?
+    let spec_v2 = parse_spec("""
+spec fn dbl(x: i64) -> i64
+    version "1.1"
+    requires { x >= 0 && x <= 2000 }
+    ensures { result == x + x }
+""")?
+    let impl_v1 = parse_impl("""
+fn dbl(x: i64) -> i64 {
+    return x + x
+}
+""")?
+    let impl_v2 = parse_impl("""
+fn dbl(x: i64) -> i64 {
+    return x * 2
+}
+""")?
+    let h_spec1 = spec_merkle_hash(spec_v1.functions[0].clone(), check_spec_file(spec_v1)?)
+    let h_spec2 = spec_merkle_hash(spec_v2.functions[0].clone(), check_spec_file(spec_v2)?)
+    let h_impl1 = impl_canonical_hash(impl_v1.functions[0].clone())
+    let h_impl2 = impl_canonical_hash(impl_v2.functions[0].clone())
+
+    // 1. Lockfile JSON round-trip & spec change detection
+    let lock = SisLockFile {
+        format_version: "0.2",
+        functions: [LockEntry {
+            name: "dbl",
+            version: "1.0",
+            spec_merkle_hash: h_spec1.clone(),
+            approver: "alice",
+            status: "Approved",
+        }],
+    }
+    let lock_decoded = std.json.decode<SisLockFile>(std.json.encode(lock))?
+    assert lock_decoded.functions[0].spec_merkle_hash == h_spec1
+    assert lock_decoded.functions[0].spec_merkle_hash != h_spec2
+
+    // 2. Proof manifest integrity hash & tamper detection
+    let body = ProofManifestBody {
+        format_version: "0.2",
+        verifier_version: AXIOM_VERIFIER_VERSION,
+        solver_version: "z3-smt2",
+        verification_level: "Contracted",
+        overall_status: "Verified",
+        functions: [ProofFnEntry {
+            name: "dbl",
+            status: "Verified",
+            spec_version: "1.0",
+            spec_merkle_hash: h_spec1.clone(),
+            impl_canonical_hash: h_impl1.clone(),
+            vc_hash: sha256_hex("vc"),
+            obligations_count: 2u64,
+        }],
+    }
+    let proof_hash = sha256_hex(std.json.encode(body))
+    let manifest = ProofManifest { body, proof_hash: proof_hash.clone() }
+    let encoded = std.json.encode(manifest)
+    let decoded = std.json.decode<ProofManifest>(encoded)?
+    assert sha256_hex(std.json.encode(decoded.body)) == decoded.proof_hash
+
+    // 3. Impl change invalidates bound hash
+    assert decoded.body.functions[0].impl_canonical_hash != h_impl2
+
+    // 4. Tampering with proof JSON breaks integrity hash
+    let tampered_raw = encoded.replace("Contracted", "End-to-End")
+    let tampered = std.json.decode<ProofManifest>(tampered_raw)?
+    assert sha256_hex(std.json.encode(tampered.body)) != tampered.proof_hash
+}

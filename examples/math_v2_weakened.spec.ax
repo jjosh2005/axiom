@@ -1,0 +1,21 @@
+// Weakened specification (drops exact equality guarantees in abs_val)
+
+spec fn increment(x: i64) -> i64
+    version "1.1"
+    needs { }
+    requires { x < i64::MAX }
+    ensures { result == x + 1 }
+
+spec fn abs_val(x: i64) -> i64
+    version "1.1"
+    needs { }
+    requires { x > i64::MIN }
+    ensures {
+        result >= 0
+    }
+
+spec fn safe_divide(a: i64, b: i64) -> i64
+    version "1.1"
+    needs { }
+    requires { b != 0 && !(a == i64::MIN && b == -1) }
+    ensures { result == a / b }

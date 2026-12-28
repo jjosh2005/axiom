@@ -1,0 +1,26 @@
+// Verified networked + threaded + console Axiom application implementation
+
+fn sanitize_packet_len(raw_len: i64) -> i64
+    needs { }
+{
+    if raw_len < 0 {
+        return 0
+    } else if raw_len > 1500 {
+        return 1500
+    } else {
+        return raw_len
+    }
+}
+
+fn main() -> i64
+    needs { Network, Threading, Console }
+{
+    // Real OS UDP loopback socket bind check (port 0 = ephemeral OS-assigned port, verified in 0..=65535)
+    let net_ok: i64 = net_udp_bind_check(0)
+    // Sanitize an adversarial oversized packet length (999999 -> clamped to 1500)
+    let safe_mtu: i64 = sanitize_packet_len(999999)
+    // Run computation on a real OS thread with linear join
+    let echoed: i64 = thread_spawn_echo(safe_mtu)
+    let _printed: i64 = console_print_i64(echoed)
+    return echoed + net_ok
+}

@@ -1,0 +1,138 @@
+diff --git a/compiler/drive/cli.blood b/compiler/drive/cli.blood
+index 15aabde..d57c862 100644
+--- a/compiler/drive/cli.blood
++++ b/compiler/drive/cli.blood
+@@ -133,6 +133,12 @@ priv fn exec_self_opening(
+             let (text, code) = provide { std.os.Libc } { blood.drive_core.toolchain_exec(args) }
+             render_command_output("toolchain", text, code, cli_exit_is_non_error(inv.cmd, code), inv.format)
+         }
++        Command.Axiom { args } => {
++            let (text, code) = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
++                blood.axiom.exec_axiom_cli(args)
++            }
++            render_command_output("axiom", text, code, code == 0u8, inv.format)
++        }
+         Command.Update { check, offline } => {
+             let (text, code) = provide { std.os.Libc } { blood.drive_core.toolchain_update_exec(check, offline) }
+             render_command_output("update", text, code, cli_exit_is_non_error(inv.cmd, code), inv.format)
+diff --git a/compiler/drive/cli_parse.blood b/compiler/drive/cli_parse.blood
+index 0fb4030..9facc26 100644
+--- a/compiler/drive/cli_parse.blood
++++ b/compiler/drive/cli_parse.blood
+@@ -13,7 +13,7 @@ pub const DRIVE_DEFAULT_BRANCH: str = "main"
+ @derive(Copy)
+ pub enum CommandVerb {
+     New, Load, Check, Lint, Test, Bench, Show, Build, Run, Profile, Pkg, Cache,
+-    Toolchain, Update, Lsp, Map, Guide, Rewrite,
++    Toolchain, Update, Lsp, Map, Guide, Rewrite, Axiom,
+ }
+ 
+ /// How a verb interacts with the project store:
+@@ -70,7 +70,7 @@ pub struct VerbSpec {
+     accepts_frozen: bool = true
+ }
+ 
+-pub const VERB_SPECS: [VerbSpec; 18] = [
++pub const VERB_SPECS: [VerbSpec; 19] = [
+     VerbSpec { kind: CommandVerb.New, verb: "new", args_help: "[PATH] [--name PKG] [--lib | --workspace]", flags: "--name= --lib --workspace", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_db: false, accepts_store_branch: false, accepts_frozen: false },
+     VerbSpec { kind: CommandVerb.Pkg, verb: "pkg", args_help: "add|remove|update|lock|fetch|why|info|search", flags: "--name= --test --path= --tag= --branch= --rev= --hash= --caps=+ --allow-ffi --allow-callback=+ --dry-run --offline", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_db: false, accepts_store_branch: false },
+     VerbSpec { kind: CommandVerb.Cache, verb: "cache", args_help: "prune [--max-gb N] [--dry-run]", flags: "--max-gb= --dry-run", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_store_branch: false },
+@@ -109,6 +109,18 @@ pub const VERB_SPECS: [VerbSpec; 18] = [
+         accepts_store_branch: false,
+         accepts_frozen: false,
+     },
++    VerbSpec {
++        kind: CommandVerb.Axiom,
++        verb: "axiom",
++        args_help: "init-config|approve|verify|build|refine|check-proof [ARGS...] [-o OUT] [--config FILE] [--lock FILE] [--proof FILE] [--approver NAME] [--entry FN] [--emit-blood FILE]",
++        flags: "-o= --config= --lock= --proof= --approver= --entry= --emit-blood=",
++        store_policy: StorePolicy.NoStore,
++        stage: blood.drive_core.ProfileStage.Check,
++        identity: false,
++        accepts_db: false,
++        accepts_store_branch: false,
++        accepts_frozen: false,
++    },
+ ]
+ 
+ /// Whether a mutating verb (`lint --fix`, `rewrite`) commits or previews changes.
+@@ -180,6 +192,8 @@ pub enum Command {
+         dirty: DirtyPolicy
+         in_dirs: Vec<str>
+     }
++    /// `blood axiom approve|verify|refine|check-proof ...`: formal contract verification and SIS.
++    Axiom { args: Vec<str> }
+ }
+ 
+ priv const CLI_BUILD_EMIT_IR_NEEDS_OUT: str = "--emit-ir writes an IR directory and requires -o DIR"
+@@ -543,6 +557,38 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) ->
+             Command.Show { names, mode, all: split.switches.contains("--all"), kind: callers_kind }
+         }
+         CommandVerb.Toolchain => Command.Toolchain { args: split.positionals.clone() }
++        CommandVerb.Axiom => {
++            let ax_args = split.positionals.clone()
++            if split.values.lookup("-o") is Option.Some(v) {
++                ax_args.push("-o")
++                ax_args.push(v)
++            }
++            if split.values.lookup("--config") is Option.Some(v) {
++                ax_args.push("--config")
++                ax_args.push(v)
++            }
++            if split.values.lookup("--lock") is Option.Some(v) {
++                ax_args.push("--lock")
++                ax_args.push(v)
++            }
++            if split.values.lookup("--proof") is Option.Some(v) {
++                ax_args.push("--proof")
++                ax_args.push(v)
++            }
++            if split.values.lookup("--approver") is Option.Some(v) {
++                ax_args.push("--approver")
++                ax_args.push(v)
++            }
++            if split.values.lookup("--entry") is Option.Some(v) {
++                ax_args.push("--entry")
++                ax_args.push(v)
++            }
++            if split.values.lookup("--emit-blood") is Option.Some(v) {
++                ax_args.push("--emit-blood")
++                ax_args.push(v)
++            }
++            Command.Axiom { args: ax_args }
++        }
+         CommandVerb.Update => {
+             if split.positionals.len() > 0u64 {
+                 fail CliError.BadOperand { verb: verb.clone(), arg: split.positionals[0].clone(), want: "no positional arguments (use 'blood toolchain install <ver>' for a specific version)" }
+@@ -1244,7 +1290,7 @@ pub const HELP_GROUPS: [HelpGroup; 3] = [
+         title: "Project & Packages",
+         verbs: "new load pkg cache toolchain update lsp rewrite",
+     },
+-    HelpGroup { title: "Reference", verbs: "guide" },
++    HelpGroup { title: "Reference", verbs: "guide axiom" },
+ ]
+ 
+ /// What replaces a retired verb (`edit`, `status`, `forge`, `key`, `daemon`); `None` otherwise.
+@@ -1983,7 +2029,8 @@ pub fn parse_args(args: Vec<str>, default_db: str, default_format: blood.diag.Re
+         | CommandVerb.Lsp
+         | CommandVerb.Map
+         | CommandVerb.Guide
+-        | .Rewrite => check_once_value_flags(verb_word, specs, split)?
++        | .Rewrite
++        | CommandVerb.Axiom => check_once_value_flags(verb_word, specs, split)?
+     }
+     for entry: (str, Option<str>) in split.ordered {
+         let (name, val) = entry
+diff --git a/compiler/drive/query_v2.blood b/compiler/drive/query_v2.blood
+index 0eeb5c2..b811cc9 100644
+--- a/compiler/drive/query_v2.blood
++++ b/compiler/drive/query_v2.blood
+@@ -36,7 +36,7 @@ pub fn query_v2_validate(inv: CliInvocation) -> QueryAdmission {
+         // `test` is routed to `dispatch_test_plan_k2`; `NoStore` verbs are handled before
+         // `query_v2_validate` is called.
+         .Test | .New | .BuildStdStore | .Run | .Pkg | .Guide
+-            | .Cache | .Toolchain | .Update | .Lsp | .Rewrite => .Unsupported
++            | .Cache | .Toolchain | .Update | .Lsp | .Rewrite | .Axiom => .Unsupported
+     }
+ }
+ 

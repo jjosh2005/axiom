@@ -1,0 +1,26 @@
+# Virtual environments & Python caches
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+
+# Blood / Axiom build & staging artifacts
+.blood/
+.blood-bin/
+.blood-db*/
+.llvm/
+.axiom-build-stage/
+blood-fork/
+blood-axiom
+blood-axiom.exe
+*.exe
+*.pdb
+*.obj
+*.o
+
+# Generated example lock/proof/blood outputs
+*.generated.blood
+axiom_demo.*
+examples/*.sis.lock
+examples/*.proof.json

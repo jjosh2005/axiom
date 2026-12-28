@@ -1,0 +1,74 @@
+/// Axiom v0.2 AST and error types, implemented in Blood under `namespace blood.axiom;`.
+namespace blood.axiom;
+
+pub const AXIOM_I64_MIN: i64 = -9223372036854775807i64 - 1i64
+pub const AXIOM_I64_MAX: i64 = 9223372036854775807i64
+pub const AXIOM_VERIFIER_VERSION: str = "0.2.0-blood"
+
+/// Structured error for Axiom parsing, type checking, verification, and SIS operations.
+pub enum AxiomError {
+    Parse { msg: str }
+    TypeCheck { msg: str }
+    Io { msg: str }
+    Json { msg: str }
+    Solver { msg: str }
+}
+
+/// Expressions in Axiom specifications and implementations.
+pub enum AxiomExpr {
+    IntLit { value: i64 }
+    BoolLit { value: bool }
+    Var { name: str }
+    Unary { op: str, operand: AxiomExpr }
+    Binary { op: str, left: AxiomExpr, right: AxiomExpr }
+    Call { callee: str, args: Vec<AxiomExpr> }
+    IfExpr { cond: AxiomExpr, then_expr: AxiomExpr, else_expr: AxiomExpr }
+}
+
+/// Statements in Axiom function implementations.
+pub enum AxiomStmt {
+    Let { name: str, type_name: Option<str>, value: AxiomExpr }
+    If { cond: AxiomExpr, then_body: Vec<AxiomStmt>, else_body: Vec<AxiomStmt> }
+    Return { value: AxiomExpr }
+}
+
+/// Function parameter in `.spec.ax` or `.impl.ax`.
+pub struct AxiomParam {
+    pub name: str
+    pub type_name: str
+    pub is_mut: bool = false
+}
+
+/// Authoritative function specification from a `.spec.ax` file.
+pub struct FnSpec {
+    pub name: str
+    pub params: Vec<AxiomParam>
+    pub ret_type: str
+    pub effects: Vec<str> = []
+    pub modifies: Vec<str> = []
+    pub preconds: Vec<AxiomExpr> = []
+    pub postconds: Vec<AxiomExpr> = []
+    pub version: str = "1.0"
+}
+
+/// Function implementation from an `.impl.ax` file.
+pub struct FnImpl {
+    pub name: str
+    pub params: Vec<AxiomParam>
+    pub ret_type: str
+    pub effects: Vec<str> = []
+    pub modifies: Vec<str> = []
+    pub preconds: Vec<AxiomExpr> = []
+    pub postconds: Vec<AxiomExpr> = []
+    pub body: Vec<AxiomStmt> = []
+}
+
+/// Parsed `.spec.ax` file.
+pub struct SpecFile {
+    pub functions: Vec<FnSpec>
+}
+
+/// Parsed `.impl.ax` file.
+pub struct ImplFile {
+    pub functions: Vec<FnImpl>
+}

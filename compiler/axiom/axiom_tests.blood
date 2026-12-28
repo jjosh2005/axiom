@@ -1,0 +1,347 @@
+/// Native Blood acceptance test suite for `compiler/axiom/` (Axiom v0.2 Section 12.2 / v0.1 Section 23).
+namespace blood.axiom;
+
+test "axiom: 01 correct impl satisfies approved contract" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let spec = parse_spec("""
+spec fn increment(x: i64) -> i64
+    version "1.0"
+    needs { }
+    requires { x < i64::MAX }
+    ensures { result == x + 1 }
+""")?
+        let impl_f = parse_impl("""
+fn increment(x: i64) -> i64
+    needs { }
+{
+    return x + 1
+}
+""")?
+        let _ = approve_spec_file(spec, "inc.sis.lock", "alice")?
+        let ap = check_spec_approval(spec, "inc.sis.lock")?
+        assert ap.approved
+
+        let vir = lower_to_vir(spec, impl_f)?
+        let vr = verify_function(vir[0].clone(), false)?
+        assert vr.status == VerifyStatus.Verified
+
+        let _ = write_proof_artifact(spec, impl_f, [vr], "inc.proof.json")?
+        let val = validate_proof_artifact(spec, impl_f, "inc.sis.lock", "inc.proof.json")?
+        assert val.valid
+    }
+}
+
+test "axiom: 02 impl violates postcondition rejected" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } {
+        let spec = parse_spec("""
+spec fn increment(x: i64) -> i64
+    requires { x < i64::MAX - 1 }
+    ensures { result == x + 1 }
+""")?
+        let impl_f = parse_impl("""
+fn increment(x: i64) -> i64 {
+    return x + 2
+}
+""")?
+        let vir = lower_to_vir(spec, impl_f)?
+        let vr = verify_function(vir[0].clone(), false)?
+        assert vr.status == VerifyStatus.Refuted
+    }
+}
+
+test "axiom: 03 stronger precondition rejected" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } {
+        let spec = parse_spec("""
+spec fn nonneg(x: i64) -> i64
+    requires { x >= 0 }
+    ensures { result >= 0 }
+""")?
+        let impl_f = parse_impl("""
+fn nonneg(x: i64) -> i64
+    requires { x > 0 }
+{
+    return x
+}
+""")?
+        let vir = lower_to_vir(spec, impl_f)?
+        let vr = verify_function(vir[0].clone(), false)?
+        assert vr.status == VerifyStatus.Refuted
+
+        let stronger_spec = parse_spec("""
+spec fn nonneg(x: i64) -> i64
+    requires { x > 0 }
+    ensures { result >= 0 }
+""")?
+        let ref = check_refinement(spec.functions[0].clone(), stronger_spec.functions[0].clone(), false)?
+        assert !ref.is_refinement
+        assert ref.status == VerifyStatus.Refuted
+    }
+}
+
+test "axiom: 04 weakened postcondition rejected and conditional refinement accepted" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } {
+        let old_spec = parse_spec("""
+spec fn abs_val(x: i64) -> i64
+    requires { x > i64::MIN }
+    ensures {
+        result >= 0
+        (x >= 0 => result == x)
+        (x < 0 => result == -x)
+    }
+""")?
+        let weakened = parse_spec("""
+spec fn abs_val(x: i64) -> i64
+    requires { x > i64::MIN }
+    ensures { result >= 0 }
+""")?
+        let r1 = check_refinement(old_spec.functions[0].clone(), weakened.functions[0].clone(), false)?
+        assert !r1.is_refinement
+        assert r1.status == VerifyStatus.Refuted
+
+        // Valid conditional refinement: weakens P to true, preserves Q on old P
+        let clamp_old = parse_spec("""
+spec fn clamp_pos(x: i64) -> i64
+    requires { x >= 0 }
+    ensures { result == x }
+""")?
+        let clamp_new = parse_spec("""
+spec fn clamp_pos(y: i64) -> i64
+    requires { true }
+    ensures {
+        (y >= 0 => result == y)
+        (y < 0 => result == 0)
+    }
+""")?
+        let r2 = check_refinement(clamp_old.functions[0].clone(), clamp_new.functions[0].clone(), false)?
+        assert r2.is_refinement
+        assert r2.status == VerifyStatus.Verified
+    }
+}
+
+test "axiom: 05 expanded effects rejected" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } {
+        let old_spec = parse_spec("""
+spec fn compute(x: i64) -> i64
+    needs { Clock }
+    requires { x >= 0 }
+    ensures { result == x }
+""")?
+        let expanded = parse_spec("""
+spec fn compute(x: i64) -> i64
+    needs { Clock, Network }
+    requires { x >= 0 }
+    ensures { result == x }
+""")?
+        let r = check_refinement(old_spec.functions[0].clone(), expanded.functions[0].clone(), false)?
+        assert !r.is_refinement
+
+        let bad_impl = parse_impl("""
+fn compute(x: i64) -> i64
+    needs { Clock, Network }
+{
+    return x
+}
+""")?
+        let rejected = try { let _ = lower_to_vir(old_spec, bad_impl)?; false } catch {
+            AxiomError.TypeCheck { .. } => true
+            _ => false
+        }
+        assert rejected
+    }
+}
+
+test "axiom: 06 contradictory contract flagged" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } {
+        let bad_pre = parse_spec("""
+spec fn bad_pre(x: i64) -> i64
+    requires { x > 10 && x < 5 }
+    ensures { result == x }
+""")?
+        let c1 = check_spec_consistency(bad_pre.functions[0].clone(), false)?
+        assert c1.status == ConsistencyStatus.Contradictory
+
+        let bad_post = parse_spec("""
+spec fn bad_post(x: i64) -> i64
+    requires { x > 0 }
+    ensures { result > x && result < x }
+""")?
+        let c2 = check_spec_consistency(bad_post.functions[0].clone(), false)?
+        assert c2.status == ConsistencyStatus.Contradictory
+    }
+}
+
+test "axiom: 07 spec and impl changes invalidate proofs and Merkle hash is alpha-invariant" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let spec_v1 = parse_spec("""
+spec fn dbl(x: i64) -> i64
+    requires { x >= 0 && x <= 1000 }
+    ensures { result == x + x }
+""")?
+        let spec_alpha = parse_spec("""
+// alpha-renamed parameter keeps identical Merkle hash
+spec fn dbl(n: i64) -> i64
+    requires { n >= 0 && n <= 1000 }
+    ensures { result == n + n }
+""")?
+        let h1 = spec_merkle_hash(spec_v1.functions[0].clone(), check_spec_file(spec_v1)?)
+        let h_alpha = spec_merkle_hash(spec_alpha.functions[0].clone(), check_spec_file(spec_alpha)?)
+        assert h1 == h_alpha
+
+        let impl_v1 = parse_impl("""
+fn dbl(x: i64) -> i64 {
+    return x + x
+}
+""")?
+        let impl_v2 = parse_impl("""
+fn dbl(x: i64) -> i64 {
+    return x * 2
+}
+""")?
+        let _ = approve_spec_file(spec_v1, "dbl.sis.lock", "alice")?
+        let vr = verify_function(lower_to_vir(spec_v1, impl_v1)?[0].clone(), false)?
+        let _ = write_proof_artifact(spec_v1, impl_v1, [vr], "dbl.proof.json")?
+        assert validate_proof_artifact(spec_v1, impl_v1, "dbl.sis.lock", "dbl.proof.json")?.valid
+
+        // Impl change invalidates proof
+        assert !validate_proof_artifact(spec_v1, impl_v2, "dbl.sis.lock", "dbl.proof.json")?.valid
+
+        // Spec change fails approval AND invalidates proof
+        let spec_v2 = parse_spec("""
+spec fn dbl(x: i64) -> i64
+    requires { x >= 0 && x <= 2000 }
+    ensures { result == x + x }
+""")?
+        assert !check_spec_approval(spec_v2, "dbl.sis.lock")?.approved
+        let _ = approve_spec_file(spec_v2, "dbl.sis.lock", "alice")?
+        assert !validate_proof_artifact(spec_v2, impl_v1, "dbl.sis.lock", "dbl.proof.json")?.valid
+    }
+}
+
+test "axiom: 08 tampered proof and solver unknown rejected" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let spec = parse_spec("""
+spec fn id_val(x: i64) -> i64
+    ensures { result == x }
+""")?
+        let impl_f = parse_impl("""
+fn id_val(x: i64) -> i64 {
+    return x
+}
+""")?
+        let _ = approve_spec_file(spec, "id.sis.lock", "alice")?
+
+        // Solver returns unknown -> never claims Verified
+        let vr_unk = verify_function(lower_to_vir(spec, impl_f)?[0].clone(), true)?
+        assert vr_unk.status == VerifyStatus.Unknown
+        let m_unk = write_proof_artifact(spec, impl_f, [vr_unk], "id_unk.proof.json")?
+        assert m_unk.body.overall_status != "Verified"
+        assert !validate_proof_artifact(spec, impl_f, "id.sis.lock", "id_unk.proof.json")?.valid
+
+        // Valid proof, then tamper with JSON on disk -> rejected
+        let vr_ok = verify_function(lower_to_vir(spec, impl_f)?[0].clone(), false)?
+        let _ = write_proof_artifact(spec, impl_f, [vr_ok], "id_ok.proof.json")?
+        assert validate_proof_artifact(spec, impl_f, "id.sis.lock", "id_ok.proof.json")?.valid
+        let raw = std.sys.Fs.read_text("id_ok.proof.json")?
+        let tampered = raw.replace("Contracted", "End-to-End")
+        std.sys.write_text("id_ok.proof.json", tampered)?
+        assert !validate_proof_artifact(spec, impl_f, "id.sis.lock", "id_ok.proof.json")?.valid
+    }
+}
+
+test "axiom: 09 call contract composition verifies valid calls and rejects callee precondition violations" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } {
+        let spec = parse_spec("""
+spec fn safe_div(a: i64, b: i64) -> i64
+    requires { b != 0 && !(a == i64::MIN && b == -1) }
+    ensures { result == a / b }
+
+spec fn main() -> i64
+    ensures { result == 21 }
+""")?
+        let good_impl = parse_impl("""
+fn safe_div(a: i64, b: i64) -> i64 {
+    return a / b
+}
+
+fn main() -> i64 {
+    return safe_div(42, 2)
+}
+""")?
+        let all_specs = check_spec_file(spec)?
+        let good_vir = lower_to_vir(spec, good_impl)?
+        let vr_main = verify_function_with_specs(good_vir[1].clone(), all_specs, false)?
+        assert vr_main.status == VerifyStatus.Verified
+
+        // Codegen emits valid Blood entrypoint
+        let blood_code = emit_blood_program(good_vir, "main")?
+        assert blood_code.contains("pub fn main() -> u8")
+        assert blood_code.contains("ax_safe_div(42i64, 2i64)")
+
+        // Calling safe_div(42, 0) violates callee precondition b != 0 -> Refuted!
+        let bad_impl = parse_impl("""
+fn safe_div(a: i64, b: i64) -> i64 {
+    return a / b
+}
+
+fn main() -> i64 {
+    return safe_div(42, 0)
+}
+""")?
+        let bad_vir = lower_to_vir(spec, bad_impl)?
+        let vr_bad = verify_function_with_specs(bad_vir[1].clone(), all_specs, false)?
+        assert vr_bad.status == VerifyStatus.Refuted
+    }
+}
+
+test "axiom: 10 hashed axiom.json config invalidates proofs on edit and enforces effect allowlist" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let cfg_strict = default_config()
+        let cfg_relaxed = AxiomConfig { check_overflow: false }
+        let h_strict = config_hash(cfg_strict)
+        let h_relaxed = config_hash(cfg_relaxed)
+        assert h_strict.len() == 64
+        assert h_strict != h_relaxed
+
+        let spec = parse_spec("""
+spec fn net_probe(p: i64) -> i64
+    needs { Network }
+    requires { p >= 0 && p <= 65535 }
+    ensures { result == 0 || result == -1 }
+""")?
+        let impl_f = parse_impl("""
+fn net_probe(p: i64) -> i64
+    needs { Network }
+{
+    return net_udp_bind_check(p)
+}
+""")?
+
+        // Capability sandbox: disallowing Network in axiom.json rejects the spec
+        let cfg_no_net = AxiomConfig { allow_effects: ["Console"] }
+        let blocked = try { check_config_effects(cfg_no_net, spec)?; false } catch {
+            AxiomError.TypeCheck { .. } => true
+            _ => false
+        }
+        assert blocked
+
+        // Approve & verify under strict config -> records stdlib trust boundary & config_hash
+        let _ = approve_spec_file_with_config(spec, "net.sis.lock", "owner", cfg_strict)?
+        let all_specs = check_spec_file(spec)?
+        let vir = lower_to_vir(spec, impl_f)?
+        let assums = collect_stdlib_assumptions(vir, cfg_strict)?
+        assert assums.len() == 1
+        assert assums[0] == "stdlib_trust_boundary:net_udp_bind_check"
+
+        let vr = verify_function_configured(vir[0].clone(), all_specs, cfg_strict.check_overflow, cfg_strict.solver_timeout_ms, false)?
+        assert vr.status == VerifyStatus.Verified
+        let m = write_proof_artifact_with_config(spec, impl_f, [vr], "net.proof.json", cfg_strict, assums)?
+        assert m.body.config_hash == h_strict
+        assert m.body.trusted_assumptions.len() == 1
+
+        // Valid under strict config
+        assert validate_proof_artifact_with_config(spec, impl_f, "net.sis.lock", "net.proof.json", cfg_strict)?.valid
+        // Changing config (e.g. disabling overflow checks) invalidates both lockfile approval and proof!
+        assert !check_spec_approval_with_config(spec, "net.sis.lock", cfg_relaxed)?.approved
+        assert !validate_proof_artifact_with_config(spec, impl_f, "net.sis.lock", "net.proof.json", cfg_relaxed)?.valid
+    }
+}

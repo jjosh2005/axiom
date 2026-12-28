@@ -1,0 +1,497 @@
+"""Verification Condition (VC) generator and Z3 SMT solver engine."""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Dict, List, Optional, Tuple
+
+import z3
+
+from .ast_nodes import (
+    BinaryOp,
+    BoolLit,
+    CallExpr,
+    Expr,
+    FnSpec,
+    IfExpr,
+    IfStmt,
+    IntLit,
+    LetStmt,
+    ReturnStmt,
+    Stmt,
+    UnaryOp,
+    Var,
+)
+from .parser import I64_MAX, I64_MIN
+from .vir import VerifiedFnIR
+
+
+class VerifyStatus(str, Enum):
+    VERIFIED = "Verified"
+    REFUTED = "Refuted"
+    UNKNOWN = "Unknown"
+
+
+@dataclass
+class ObligationResult:
+    label: str
+    status: VerifyStatus
+    counterexample: Optional[Dict[str, object]] = None
+    reason: Optional[str] = None
+    smt2: str = ""
+
+
+@dataclass
+class FunctionVerifyResult:
+    name: str
+    status: VerifyStatus
+    obligations: List[ObligationResult] = field(default_factory=list)
+    vc_hash: str = ""
+    solver_version: str = ""
+
+
+def z3_version_string() -> str:
+    return f"z3-{z3.get_version_string()}"
+
+
+def _make_var(name: str, type_name: str) -> z3.ExprRef:
+    if type_name == "i64":
+        return z3.Int(name)
+    if type_name == "bool":
+        return z3.Bool(name)
+    raise ValueError(f"Unsupported Z3 type: {type_name}")
+
+
+def i64_bounds(var: z3.ArithRef) -> z3.BoolRef:
+    return z3.And(var >= I64_MIN, var <= I64_MAX)
+
+
+def _extract_model(model: z3.ModelRef, sym_vars: Dict[str, z3.ExprRef]) -> Dict[str, object]:
+    out: Dict[str, object] = {}
+    for name, sym in sym_vars.items():
+        val = model.eval(sym, model_completion=True)
+        if z3.is_int_value(val):
+            out[name] = val.as_long()
+        elif z3.is_true(val):
+            out[name] = True
+        elif z3.is_false(val):
+            out[name] = False
+        else:
+            out[name] = str(val)
+    return out
+
+
+class _SymExecState:
+    def __init__(self, all_specs: Dict[str, FnSpec]) -> None:
+        self.all_specs = all_specs
+        self._call_counter = 0
+
+    def fresh_call_var(self, callee: str, ret_type: str) -> z3.ExprRef:
+        self._call_counter += 1
+        return _make_var(f"__call_{callee}_{self._call_counter}", ret_type)
+
+
+def expr_to_z3(
+    expr: Expr,
+    env: Dict[str, z3.ExprRef],
+    *,
+    check_overflow: bool = False,
+    safety_vcs: Optional[List[Tuple[str, z3.BoolRef]]] = None,
+    assumptions: Optional[List[z3.BoolRef]] = None,
+    exec_state: Optional[_SymExecState] = None,
+) -> z3.ExprRef:
+    """Translates an Axiom Expr into a Z3 expression, optionally recording safety VCs."""
+    if isinstance(expr, IntLit):
+        return z3.IntVal(expr.value)
+    if isinstance(expr, BoolLit):
+        return z3.BoolVal(expr.value)
+    if isinstance(expr, Var):
+        return env[expr.name]
+    if isinstance(expr, UnaryOp):
+        v = expr_to_z3(
+            expr.operand,
+            env,
+            check_overflow=check_overflow,
+            safety_vcs=safety_vcs,
+            assumptions=assumptions,
+            exec_state=exec_state,
+        )
+        if expr.op == "-":
+            res = -v
+            if check_overflow and safety_vcs is not None:
+                safety_vcs.append(("negation_overflow", i64_bounds(res)))
+            return res
+        if expr.op == "!":
+            return z3.Not(v)
+        raise ValueError(f"Unknown unary op: {expr.op}")
+    if isinstance(expr, BinaryOp):
+        l = expr_to_z3(
+            expr.left,
+            env,
+            check_overflow=check_overflow,
+            safety_vcs=safety_vcs,
+            assumptions=assumptions,
+            exec_state=exec_state,
+        )
+        r = expr_to_z3(
+            expr.right,
+            env,
+            check_overflow=check_overflow,
+            safety_vcs=safety_vcs,
+            assumptions=assumptions,
+            exec_state=exec_state,
+        )
+        op = expr.op
+        if op == "+":
+            res = l + r
+            if check_overflow and safety_vcs is not None:
+                safety_vcs.append(("add_overflow", i64_bounds(res)))
+            return res
+        if op == "-":
+            res = l - r
+            if check_overflow and safety_vcs is not None:
+                safety_vcs.append(("sub_overflow", i64_bounds(res)))
+            return res
+        if op == "*":
+            res = l * r
+            if check_overflow and safety_vcs is not None:
+                safety_vcs.append(("mul_overflow", i64_bounds(res)))
+            return res
+        if op == "/":
+            if check_overflow and safety_vcs is not None:
+                safety_vcs.append(("div_by_zero", r != 0))
+                safety_vcs.append(
+                    ("div_overflow", z3.Not(z3.And(l == I64_MIN, r == -1)))
+                )
+            return l / r
+        if op == "%":
+            if check_overflow and safety_vcs is not None:
+                safety_vcs.append(("mod_by_zero", r != 0))
+            return l % r
+        if op == "==":
+            return l == r
+        if op == "!=":
+            return l != r
+        if op == "<":
+            return l < r
+        if op == "<=":
+            return l <= r
+        if op == ">":
+            return l > r
+        if op == ">=":
+            return l >= r
+        if op == "&&":
+            return z3.And(l, r)
+        if op == "||":
+            return z3.Or(l, r)
+        if op == "=>":
+            return z3.Implies(l, r)
+        raise ValueError(f"Unknown binary op: {op}")
+    if isinstance(expr, IfExpr):
+        c = expr_to_z3(
+            expr.cond,
+            env,
+            check_overflow=check_overflow,
+            safety_vcs=safety_vcs,
+            assumptions=assumptions,
+            exec_state=exec_state,
+        )
+        t_vcs: List[Tuple[str, z3.BoolRef]] = []
+        e_vcs: List[Tuple[str, z3.BoolRef]] = []
+        t = expr_to_z3(
+            expr.then_expr,
+            env,
+            check_overflow=check_overflow,
+            safety_vcs=t_vcs,
+            assumptions=assumptions,
+            exec_state=exec_state,
+        )
+        e = expr_to_z3(
+            expr.else_expr,
+            env,
+            check_overflow=check_overflow,
+            safety_vcs=e_vcs,
+            assumptions=assumptions,
+            exec_state=exec_state,
+        )
+        if safety_vcs is not None:
+            for lbl, vc in t_vcs:
+                safety_vcs.append((lbl, z3.Implies(c, vc)))
+            for lbl, vc in e_vcs:
+                safety_vcs.append((lbl, z3.Implies(z3.Not(c), vc)))
+        return z3.If(c, t, e)
+    if isinstance(expr, CallExpr):
+        if exec_state is None or expr.callee not in exec_state.all_specs:
+            raise ValueError(f"Cannot symbolize call to unknown function {expr.callee!r}")
+        callee_spec = exec_state.all_specs[expr.callee]
+        arg_vals = [
+            expr_to_z3(
+                arg,
+                env,
+                check_overflow=check_overflow,
+                safety_vcs=safety_vcs,
+                assumptions=assumptions,
+                exec_state=exec_state,
+            )
+            for arg in expr.args
+        ]
+        callee_env = {p.name: v for p, v in zip(callee_spec.params, arg_vals)}
+        # Caller must establish callee's preconditions
+        if safety_vcs is not None:
+            for idx, req in enumerate(callee_spec.requires):
+                safety_vcs.append(
+                    (f"call_{callee_spec.name}_pre_{idx}", expr_to_z3(req, callee_env))
+                )
+        res_var = exec_state.fresh_call_var(callee_spec.name, callee_spec.ret_type)
+        callee_env["result"] = res_var
+        if assumptions is not None:
+            if callee_spec.ret_type == "i64":
+                assumptions.append(i64_bounds(res_var))
+            for ens in callee_spec.ensures:
+                assumptions.append(expr_to_z3(ens, callee_env))
+        return res_var
+
+    raise ValueError(f"Unsupported expression: {type(expr).__name__}")
+
+
+@dataclass
+class _ExecPath:
+    path_conds: List[z3.BoolRef]
+    assumptions: List[z3.BoolRef]
+    safety_vcs: List[Tuple[str, z3.BoolRef]]
+    return_val: Optional[z3.ExprRef]
+
+
+def _exec_stmts(
+    stmts: Tuple[Stmt, ...],
+    env: Dict[str, z3.ExprRef],
+    path_conds: List[z3.BoolRef],
+    assumptions: List[z3.BoolRef],
+    safety_vcs: List[Tuple[str, z3.BoolRef]],
+    exec_state: _SymExecState,
+) -> List[_ExecPath]:
+    if not stmts:
+        return [_ExecPath(path_conds, assumptions, safety_vcs, None)]
+
+    stmt = stmts[0]
+    rest = stmts[1:]
+
+    if isinstance(stmt, LetStmt):
+        local_safety = list(safety_vcs)
+        local_assumptions = list(assumptions)
+        val = expr_to_z3(
+            stmt.value,
+            env,
+            check_overflow=True,
+            safety_vcs=local_safety,
+            assumptions=local_assumptions,
+            exec_state=exec_state,
+        )
+        new_env = dict(env)
+        new_env[stmt.name] = val
+        return _exec_stmts(rest, new_env, path_conds, local_assumptions, local_safety, exec_state)
+
+    if isinstance(stmt, ReturnStmt):
+        local_safety = list(safety_vcs)
+        local_assumptions = list(assumptions)
+        val = expr_to_z3(
+            stmt.value,
+            env,
+            check_overflow=True,
+            safety_vcs=local_safety,
+            assumptions=local_assumptions,
+            exec_state=exec_state,
+        )
+        return [_ExecPath(path_conds, local_assumptions, local_safety, val)]
+
+    if isinstance(stmt, IfStmt):
+        local_safety = list(safety_vcs)
+        local_assumptions = list(assumptions)
+        cond = expr_to_z3(
+            stmt.cond,
+            env,
+            check_overflow=True,
+            safety_vcs=local_safety,
+            assumptions=local_assumptions,
+            exec_state=exec_state,
+        )
+        results: List[_ExecPath] = []
+        # Then branch
+        then_paths = _exec_stmts(
+            stmt.then_body,
+            dict(env),
+            path_conds + [cond],
+            list(local_assumptions),
+            list(local_safety),
+            exec_state,
+        )
+        for p in then_paths:
+            if p.return_val is not None:
+                results.append(p)
+            else:
+                results.extend(
+                    _exec_stmts(rest, dict(env), p.path_conds, p.assumptions, p.safety_vcs, exec_state)
+                )
+        # Else branch
+        else_paths = _exec_stmts(
+            stmt.else_body,
+            dict(env),
+            path_conds + [z3.Not(cond)],
+            list(local_assumptions),
+            list(local_safety),
+            exec_state,
+        )
+        for p in else_paths:
+            if p.return_val is not None:
+                results.append(p)
+            else:
+                results.extend(
+                    _exec_stmts(rest, dict(env), p.path_conds, p.assumptions, p.safety_vcs, exec_state)
+                )
+        return results
+
+    raise ValueError(f"Unsupported statement: {type(stmt).__name__}")
+
+
+def check_validity(
+    assumptions: List[z3.BoolRef],
+    goal: z3.BoolRef,
+    sym_vars: Dict[str, z3.ExprRef],
+    label: str,
+    *,
+    timeout_ms: int = 5000,
+    force_unknown: bool = False,
+) -> ObligationResult:
+    """Checks validity of (assumptions => goal) by testing sat(assumptions && !goal)."""
+    solver = z3.Solver()
+    solver.set("timeout", timeout_ms)
+    for a in assumptions:
+        solver.add(a)
+    solver.add(z3.Not(goal))
+    smt2 = solver.to_smt2()
+
+    if force_unknown:
+        return ObligationResult(
+            label=label,
+            status=VerifyStatus.UNKNOWN,
+            reason="Solver returned unknown (timeout or incomplete theory)",
+            smt2=smt2,
+        )
+
+    res = solver.check()
+    if res == z3.unsat:
+        return ObligationResult(label=label, status=VerifyStatus.VERIFIED, smt2=smt2)
+    if res == z3.sat:
+        model = _extract_model(solver.model(), sym_vars)
+        return ObligationResult(
+            label=label,
+            status=VerifyStatus.REFUTED,
+            counterexample=model,
+            reason=f"Counterexample violates {label}",
+            smt2=smt2,
+        )
+    return ObligationResult(
+        label=label,
+        status=VerifyStatus.UNKNOWN,
+        reason=f"Solver returned unknown: {solver.reason_unknown()}",
+        smt2=smt2,
+    )
+
+
+def verify_function(
+    fn_ir: VerifiedFnIR,
+    all_specs: Dict[str, FnSpec],
+    *,
+    timeout_ms: int = 5000,
+    force_unknown: bool = False,
+) -> FunctionVerifyResult:
+    """Generates VCs for a VerifiedFnIR and verifies them using Z3."""
+    param_vars: Dict[str, z3.ExprRef] = {
+        p.name: _make_var(p.name, p.type_name) for p in fn_ir.params
+    }
+    base_assumptions: List[z3.BoolRef] = []
+    for p in fn_ir.params:
+        if p.type_name == "i64":
+            base_assumptions.append(i64_bounds(param_vars[p.name]))
+
+    spec_pre_exprs = [expr_to_z3(req, param_vars) for req in fn_ir.requires]
+    obligations: List[ObligationResult] = []
+
+    # 1. If implementation declared its own requires, verify spec_pre => impl_pre
+    #    (An implementation must never demand a stronger precondition than the approved spec!)
+    for idx, impl_req in enumerate(fn_ir.impl_requires):
+        impl_pre_z3 = expr_to_z3(impl_req, param_vars)
+        obligations.append(
+            check_validity(
+                base_assumptions + spec_pre_exprs,
+                impl_pre_z3,
+                param_vars,
+                f"impl_precondition_not_stronger_{idx}",
+                timeout_ms=timeout_ms,
+                force_unknown=force_unknown,
+            )
+        )
+
+    # 2. Symbolically execute body
+    exec_state = _SymExecState(all_specs)
+    paths = _exec_stmts(fn_ir.body, dict(param_vars), [], [], [], exec_state)
+
+    for p_idx, path in enumerate(paths):
+        path_assumptions = base_assumptions + spec_pre_exprs + path.path_conds + path.assumptions
+
+        # 2a. Safety VCs (overflow, div-by-zero, callee preconditions)
+        for s_lbl, s_goal in path.safety_vcs:
+            obligations.append(
+                check_validity(
+                    path_assumptions,
+                    s_goal,
+                    param_vars,
+                    f"path{p_idx}_{s_lbl}",
+                    timeout_ms=timeout_ms,
+                    force_unknown=force_unknown,
+                )
+            )
+
+        # 2b. Postconditions
+        assert path.return_val is not None
+        ens_env = dict(param_vars)
+        ens_env["result"] = path.return_val
+        for e_idx, ens in enumerate(fn_ir.ensures):
+            ens_z3 = expr_to_z3(ens, ens_env)
+            obligations.append(
+                check_validity(
+                    path_assumptions,
+                    ens_z3,
+                    param_vars,
+                    f"path{p_idx}_postcondition_{e_idx}",
+                    timeout_ms=timeout_ms,
+                    force_unknown=force_unknown,
+                )
+            )
+
+    # Aggregate status: REFUTED > UNKNOWN > VERIFIED
+    overall = VerifyStatus.VERIFIED
+    for ob in obligations:
+        if ob.status == VerifyStatus.REFUTED:
+            overall = VerifyStatus.REFUTED
+            break
+        if ob.status == VerifyStatus.UNKNOWN:
+            overall = VerifyStatus.UNKNOWN
+
+    # Compute canonical VC hash over all generated SMT-LIB2 scripts
+    hasher = hashlib.sha256()
+    for ob in obligations:
+        hasher.update(ob.label.encode("utf-8"))
+        hasher.update(b"\x00")
+        hasher.update(ob.smt2.encode("utf-8"))
+        hasher.update(b"\x00")
+
+    return FunctionVerifyResult(
+        name=fn_ir.name,
+        status=overall,
+        obligations=obligations,
+        vc_hash=hasher.hexdigest(),
+        solver_version=z3_version_string(),
+    )

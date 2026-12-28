@@ -1,0 +1,282 @@
+/// Contracted Axiom standard library bindings (`Console`, `Network`, `FileSystem`,
+/// `Clock`, `Threading`, `Process`) backed directly by Blood's `std.sys.*`.
+///
+/// External I/O and network reads are modeled in Z3 as unconstrained symbolic values
+/// within their contracted domain so callers must prove safety for ALL possible external
+/// inputs (including malformed/adversarial inputs), while recording the OS call as an
+/// explicit `trusted_assumption` in `.proof.json`.
+namespace blood.axiom;
+
+priv fn i64_range_expr(var_name: str) -> AxiomExpr {
+    AxiomExpr.Binary {
+        op: "&&",
+        left: AxiomExpr.Binary {
+            op: ">=",
+            left: AxiomExpr.Var { name: var_name.clone() },
+            right: AxiomExpr.IntLit { value: AXIOM_I64_MIN },
+        },
+        right: AxiomExpr.Binary {
+            op: "<=",
+            left: AxiomExpr.Var { name: var_name.clone() },
+            right: AxiomExpr.IntLit { value: AXIOM_I64_MAX },
+        },
+    }
+}
+
+/// Returns the authoritative contracts for built-in Axiom stdlib functions.
+pub fn stdlib_specs() -> Map<str, FnSpec> {
+    let m: Map<str, FnSpec> = Map.new<str, FnSpec>()
+
+    // 1. Console I/O
+    m.insert("console_print_i64", FnSpec {
+        name: "console_print_i64",
+        params: [AxiomParam { name: "val", type_name: "i64" }],
+        ret_type: "i64",
+        effects: ["Console"],
+        preconds: [],
+        postconds: [AxiomExpr.Binary {
+            op: "==",
+            left: AxiomExpr.Var { name: "result" },
+            right: AxiomExpr.IntLit { value: 0i64 },
+        }],
+        version: "std-0.2",
+    })
+    m.insert("console_read_i64", FnSpec {
+        name: "console_read_i64",
+        params: [],
+        ret_type: "i64",
+        effects: ["Console"],
+        preconds: [],
+        postconds: [i64_range_expr("result")],
+        version: "std-0.2",
+    })
+
+    // 2. Networking (real UDP socket syscalls via std.sys.Net)
+    m.insert("net_udp_bind_check", FnSpec {
+        name: "net_udp_bind_check",
+        params: [AxiomParam { name: "port", type_name: "i64" }],
+        ret_type: "i64",
+        effects: ["Network"],
+        preconds: [AxiomExpr.Binary {
+            op: "&&",
+            left: AxiomExpr.Binary {
+                op: ">=",
+                left: AxiomExpr.Var { name: "port" },
+                right: AxiomExpr.IntLit { value: 0i64 },
+            },
+            right: AxiomExpr.Binary {
+                op: "<=",
+                left: AxiomExpr.Var { name: "port" },
+                right: AxiomExpr.IntLit { value: 65535i64 },
+            },
+        }],
+        postconds: [AxiomExpr.Binary {
+            op: "||",
+            left: AxiomExpr.Binary {
+                op: "==",
+                left: AxiomExpr.Var { name: "result" },
+                right: AxiomExpr.IntLit { value: 0i64 },
+            },
+            right: AxiomExpr.Binary {
+                op: "==",
+                left: AxiomExpr.Var { name: "result" },
+                right: AxiomExpr.IntLit { value: -1i64 },
+            },
+        }],
+        version: "std-0.2",
+    })
+    m.insert("net_udp_recv_i64", FnSpec {
+        name: "net_udp_recv_i64",
+        params: [AxiomParam { name: "port", type_name: "i64" }],
+        ret_type: "i64",
+        effects: ["Network"],
+        preconds: [AxiomExpr.Binary {
+            op: "&&",
+            left: AxiomExpr.Binary {
+                op: ">",
+                left: AxiomExpr.Var { name: "port" },
+                right: AxiomExpr.IntLit { value: 0i64 },
+            },
+            right: AxiomExpr.Binary {
+                op: "<=",
+                left: AxiomExpr.Var { name: "port" },
+                right: AxiomExpr.IntLit { value: 65535i64 },
+            },
+        }],
+        postconds: [i64_range_expr("result")],
+        version: "std-0.2",
+    })
+
+    // 3. Filesystem
+    m.insert("fs_cwd_accessible", FnSpec {
+        name: "fs_cwd_accessible",
+        params: [],
+        ret_type: "bool",
+        effects: ["FileSystem"],
+        preconds: [],
+        postconds: [],
+        version: "std-0.2",
+    })
+
+    // 4. Monotonic Clock
+    m.insert("clock_now_ns", FnSpec {
+        name: "clock_now_ns",
+        params: [],
+        ret_type: "i64",
+        effects: ["Clock"],
+        preconds: [],
+        postconds: [AxiomExpr.Binary {
+            op: ">=",
+            left: AxiomExpr.Var { name: "result" },
+            right: AxiomExpr.IntLit { value: 0i64 },
+        }],
+        version: "std-0.2",
+    })
+
+    // 5. Threads (real OS thread spawn + linear join via std.sys.Thread)
+    m.insert("thread_spawn_echo", FnSpec {
+        name: "thread_spawn_echo",
+        params: [AxiomParam { name: "x", type_name: "i64" }],
+        ret_type: "i64",
+        effects: ["Threading"],
+        preconds: [AxiomExpr.Binary {
+            op: "&&",
+            left: AxiomExpr.Binary {
+                op: ">",
+                left: AxiomExpr.Var { name: "x" },
+                right: AxiomExpr.IntLit { value: AXIOM_I64_MIN },
+            },
+            right: AxiomExpr.Binary {
+                op: "<",
+                left: AxiomExpr.Var { name: "x" },
+                right: AxiomExpr.IntLit { value: AXIOM_I64_MAX },
+            },
+        }],
+        postconds: [AxiomExpr.Binary {
+            op: "==",
+            left: AxiomExpr.Var { name: "result" },
+            right: AxiomExpr.Var { name: "x" },
+        }],
+        version: "std-0.2",
+    })
+
+    // 6. Process subsystem check
+    m.insert("process_env_present", FnSpec {
+        name: "process_env_present",
+        params: [],
+        ret_type: "bool",
+        effects: ["Process"],
+        preconds: [],
+        postconds: [],
+        version: "std-0.2",
+    })
+
+    m
+}
+
+pub fn is_stdlib_fn(name: str) -> bool {
+    stdlib_specs().contains(name)
+}
+
+priv fn collect_stmt_callees(stmts: Vec<AxiomStmt>, mut out: Set<str>) {
+    for stmt in stmts {
+        match stmt {
+            AxiomStmt.Let { value, .. } => collect_callees(value, mut out)
+            AxiomStmt.If { cond, then_body, else_body } => {
+                collect_callees(cond, mut out)
+                collect_stmt_callees(then_body, mut out)
+                collect_stmt_callees(else_body, mut out)
+            }
+            AxiomStmt.Return { value } => collect_callees(value, mut out)
+        }
+    }
+}
+
+/// Collects explicit `trusted_assumptions` for any stdlib OS/IO trust boundaries called by `vir_fns`.
+pub fn collect_stdlib_assumptions(vir_fns: Vec<VerifiedFnIR>, cfg: AxiomConfig) -> Vec<str> fails { AxiomError } {
+    let stds = stdlib_specs()
+    let called: Set<str> = Set.new<str>()
+    for f in vir_fns {
+        collect_stmt_callees(f.body, mut called)
+    }
+    let out: Vec<str> = []
+    for name in called.items_view() {
+        if stds.contains(name) {
+            if !cfg.allow_stdlib_trust_boundaries {
+                fail AxiomError.TypeCheck {
+                    msg: "Config policy violation: stdlib trust-boundary call '$name' is disallowed by axiom.json"
+                }
+            }
+            out.push("stdlib_trust_boundary:$name")
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Emits the Blood stdlib wrapper implementations used when `blood axiom build` lowers `.impl.ax`.
+pub fn emit_stdlib_blood_helpers() -> str {
+    """
+priv fn ax_console_print_i64(v_val: i64) -> i64 needs { std.sys.Stdio } {
+    let s: str = ""
+    std.text.push_i64(mut s, v_val)
+    s.push("\\n")
+    let _ = try std.sys.Stdio.write_out(s)
+    0i64
+}
+
+priv fn ax_console_read_i64() -> i64 needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    let _ = try std.sys.Stdio.read_in(mut buf)
+    let txt = (try buf.to_str()) ?? ""
+    (try std.num.parse_i64(txt.trim())) ?? 0i64
+}
+
+priv fn ax_net_udp_bind_check(v_port: i64) -> i64 needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.localhost(v_port.to_u16())
+    try {
+        let fd = std.sys.bind_udp(addr)?
+        std.sys.Net.close_quiet(move fd)
+        0i64
+    } catch {
+        std.sys.IoError { .. } => -1i64
+    }
+}
+
+priv fn ax_net_udp_recv_i64(v_port: i64) -> i64 needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.localhost(v_port.to_u16())
+    try {
+        let fd = std.sys.bind_udp(addr)?
+        let buf = std.bytes.Bytes.with_capacity(64u64)
+        let _ = try std.sys.Net.recv(fd, mut buf)
+        std.sys.Net.close_quiet(move fd)
+        let txt = (try buf.to_str()) ?? ""
+        (try std.num.parse_i64(txt.trim())) ?? -1i64
+    } catch {
+        std.sys.IoError { .. } => -1i64
+    }
+}
+
+priv fn ax_fs_cwd_accessible() -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.exists(".")) ?? false
+}
+
+priv fn ax_clock_now_ns() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() & 0x7fffffffffffffffu64).to_i64()
+}
+
+priv fn ax_thread_echo_fn(move v: i64) -> i64 { v }
+
+priv fn ax_thread_spawn_echo(v_x: i64) -> i64 needs { std.sys.Threads } {
+    let arg = v_x
+    match std.sys.Thread.spawn(move arg, std.sys.Thread.Options {}, ax_thread_echo_fn) {
+        .Ok(t) => std.sys.Thread.join(move t)
+        .Err(_) => v_x
+    }
+}
+
+priv fn ax_process_env_present() -> bool needs { std.sys.Env } {
+    std.sys.Env.var("PATH").is_some()
+}
+"""
+}

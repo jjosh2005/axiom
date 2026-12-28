@@ -1,0 +1,347 @@
+/// Static type checking, effect subtyping, and Typed Verification IR (VIR) lowering.
+namespace blood.axiom;
+
+/// Lowered, type-checked function ready for VC generation.
+pub struct VerifiedFnIR {
+    pub name: str
+    pub params: Vec<AxiomParam>
+    pub ret_type: str
+    pub spec_effects: Vec<str>
+    pub impl_effects: Vec<str>
+    pub modifies: Vec<str>
+    pub preconds: Vec<AxiomExpr>
+    pub postconds: Vec<AxiomExpr>
+    pub impl_preconds: Vec<AxiomExpr>
+    pub impl_postconds: Vec<AxiomExpr>
+    pub body: Vec<AxiomStmt>
+}
+
+priv struct FnSig {
+    priv param_types: Vec<str>
+    priv ret_type: str
+    priv effects: Set<str>
+}
+
+priv fn is_valid_type(t: str) -> bool {
+    t == "i64" || t == "bool"
+}
+
+priv fn check_expr(
+    expr: AxiomExpr,
+    env: Map<str, str>,
+    sigs: Map<str, FnSig>,
+    allowed_effects: Option<Set<str>>,
+    in_spec: bool,
+) -> str fails { AxiomError } {
+    match expr {
+        AxiomExpr.IntLit { .. } => "i64"
+        AxiomExpr.BoolLit { .. } => "bool"
+        AxiomExpr.Var { name } => match env.lookup(name) {
+            Option.Some(t) => t
+            Option.None => fail AxiomError.TypeCheck { msg: "Unknown variable '$name'" }
+        }
+        AxiomExpr.Unary { op, operand } => {
+            let t = check_expr(operand, env, sigs, allowed_effects, in_spec)?
+            if op == "-" {
+                if t != "i64" { fail AxiomError.TypeCheck { msg: "Unary '-' expects i64, got $t" } }
+                return "i64"
+            }
+            if op == "!" {
+                if t != "bool" { fail AxiomError.TypeCheck { msg: "Unary '!' expects bool, got $t" } }
+                return "bool"
+            }
+            fail AxiomError.TypeCheck { msg: "Unknown unary operator '$op'" }
+        }
+        AxiomExpr.Binary { op, left, right } => {
+            let lt = check_expr(left, env, sigs, allowed_effects, in_spec)?
+            let rt = check_expr(right, env, sigs, allowed_effects, in_spec)?
+            if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" {
+                if lt != "i64" || rt != "i64" {
+                    fail AxiomError.TypeCheck { msg: "Arithmetic '$op' expects i64, got $lt and $rt" }
+                }
+                return "i64"
+            }
+            if op == "<" || op == "<=" || op == ">" || op == ">=" {
+                if lt != "i64" || rt != "i64" {
+                    fail AxiomError.TypeCheck { msg: "Comparison '$op' expects i64, got $lt and $rt" }
+                }
+                return "bool"
+            }
+            if op == "==" || op == "!=" {
+                if lt != rt {
+                    fail AxiomError.TypeCheck { msg: "Equality '$op' type mismatch: $lt vs $rt" }
+                }
+                return "bool"
+            }
+            if op == "&&" || op == "||" || op == "=>" {
+                if lt != "bool" || rt != "bool" {
+                    fail AxiomError.TypeCheck { msg: "Logical '$op' expects bool, got $lt and $rt" }
+                }
+                return "bool"
+            }
+            fail AxiomError.TypeCheck { msg: "Unknown binary operator '$op'" }
+        }
+        AxiomExpr.IfExpr { cond, then_expr, else_expr } => {
+            let ct = check_expr(cond, env, sigs, allowed_effects, in_spec)?
+            if ct != "bool" { fail AxiomError.TypeCheck { msg: "If condition must be bool, got $ct" } }
+            let tt = check_expr(then_expr, env, sigs, allowed_effects, in_spec)?
+            let et = check_expr(else_expr, env, sigs, allowed_effects, in_spec)?
+            if tt != et { fail AxiomError.TypeCheck { msg: "If branches mismatch: $tt vs $et" } }
+            tt
+        }
+        AxiomExpr.Call { callee, args } => {
+            let sig = match sigs.lookup(callee) {
+                Option.Some(s) => s
+                Option.None => fail AxiomError.TypeCheck { msg: "Unknown function '$callee'" }
+            }
+            if args.len() != sig.param_types.len() {
+                fail AxiomError.TypeCheck {
+                    msg: "Call to '$callee' expects ${sig.param_types.len()} args, got ${args.len()}"
+                }
+            }
+            for i in 0..args.len() {
+                let actual = check_expr(args[i].clone(), env, sigs, allowed_effects, in_spec)?
+                let expected = sig.param_types[i].clone()
+                if actual != expected {
+                    fail AxiomError.TypeCheck {
+                        msg: "Arg $i to '$callee' expects $expected, got $actual"
+                    }
+                }
+            }
+            if in_spec && sig.effects.len() > 0 {
+                fail AxiomError.TypeCheck {
+                    msg: "Specification expression cannot call effectful function '$callee'"
+                }
+            }
+            if allowed_effects is Option.Some(allowed) {
+                for eff in sig.effects.items_view() {
+                    if !allowed.contains(eff) {
+                        fail AxiomError.TypeCheck {
+                            msg: "Call to '$callee' requires undeclared effect '$eff'"
+                        }
+                    }
+                }
+            }
+            sig.ret_type
+        }
+    }
+}
+
+priv fn check_stmts(
+    stmts: Vec<AxiomStmt>,
+    env: Map<str, str>,
+    ret_type: str,
+    sigs: Map<str, FnSig>,
+    allowed_effects: Set<str>,
+) -> bool fails { AxiomError } {
+    let local_env = env.clone()
+    let returns_all = false
+    for stmt in stmts {
+        match stmt {
+            AxiomStmt.Let { name, type_name, value } => {
+                let vt = check_expr(value, local_env, sigs, Option.Some(allowed_effects.clone()), false)?
+                if type_name is Option.Some(declared) {
+                    if !is_valid_type(declared) {
+                        fail AxiomError.TypeCheck { msg: "Unknown type '$declared'" }
+                    }
+                    if vt != declared {
+                        fail AxiomError.TypeCheck { msg: "Let '$name' declared $declared, got $vt" }
+                    }
+                }
+                local_env.insert(name.clone(), vt)
+            }
+            AxiomStmt.If { cond, then_body, else_body } => {
+                let ct = check_expr(cond, local_env, sigs, Option.Some(allowed_effects.clone()), false)?
+                if ct != "bool" {
+                    fail AxiomError.TypeCheck { msg: "If condition must be bool, got $ct" }
+                }
+                let tr = check_stmts(then_body, local_env, ret_type, sigs, allowed_effects)?
+                let er = if else_body.len() > 0 {
+                    check_stmts(else_body, local_env, ret_type, sigs, allowed_effects)?
+                } else {
+                    false
+                }
+                if tr && er { returns_all = true }
+            }
+            AxiomStmt.Return { value } => {
+                let rt = check_expr(value, local_env, sigs, Option.Some(allowed_effects.clone()), false)?
+                if rt != ret_type {
+                    fail AxiomError.TypeCheck { msg: "Return type mismatch: expected $ret_type, got $rt" }
+                }
+                returns_all = true
+            }
+        }
+    }
+    returns_all
+}
+
+/// Validates all specifications in a `SpecFile` and returns a lookup map by function name.
+pub fn check_spec_file(spec_file: SpecFile) -> Map<str, FnSpec> fails { AxiomError } {
+    let specs: Map<str, FnSpec> = Map.new<str, FnSpec>()
+    let sigs: Map<str, FnSig> = Map.new<str, FnSig>()
+
+    // Pre-populate built-in contracted stdlib signatures
+    let stds = stdlib_specs()
+    for sname in stds.keys_view() {
+        if stds.lookup(sname) is Option.Some(sf) {
+            let ptypes: Vec<str> = []
+            for p in sf.params { ptypes.push(p.type_name.clone()) }
+            let effs: Set<str> = Set.new<str>()
+            for e in sf.effects { let _ = effs.insert(e.clone()) }
+            sigs.insert(sf.name.clone(), FnSig { param_types: ptypes, ret_type: sf.ret_type.clone(), effects: effs })
+        }
+    }
+
+    for fn_spec in spec_file.functions {
+        if specs.contains(fn_spec.name) {
+            fail AxiomError.TypeCheck { msg: "Duplicate specification for '${fn_spec.name}'" }
+        }
+        let ptypes: Vec<str> = []
+        for p in fn_spec.params {
+            if !is_valid_type(p.type_name) {
+                fail AxiomError.TypeCheck { msg: "Unknown param type '${p.type_name}' in '${fn_spec.name}'" }
+            }
+            ptypes.push(p.type_name.clone())
+        }
+        if !is_valid_type(fn_spec.ret_type) {
+            fail AxiomError.TypeCheck { msg: "Unknown return type '${fn_spec.ret_type}' in '${fn_spec.name}'" }
+        }
+        let effs: Set<str> = Set.new<str>()
+        for e in fn_spec.effects { let _ = effs.insert(e.clone()) }
+        sigs.insert(fn_spec.name.clone(), FnSig { param_types: ptypes, ret_type: fn_spec.ret_type.clone(), effects: effs })
+        specs.insert(fn_spec.name.clone(), fn_spec.clone())
+    }
+
+    for fn_spec in spec_file.functions {
+        let param_env: Map<str, str> = Map.new<str, str>()
+        for p in fn_spec.params {
+            param_env.insert(p.name.clone(), p.type_name.clone())
+        }
+        for m in fn_spec.modifies {
+            if !param_env.contains(m) {
+                fail AxiomError.TypeCheck { msg: "modifies references unknown param '$m' in '${fn_spec.name}'" }
+            }
+        }
+        for r in fn_spec.preconds {
+            let t = check_expr(r, param_env, sigs, Option.Some(Set.new<str>()), true)?
+            if t != "bool" {
+                fail AxiomError.TypeCheck { msg: "requires clause in '${fn_spec.name}' must be bool, got $t" }
+            }
+        }
+        let ens_env = param_env.clone()
+        ens_env.insert("result", fn_spec.ret_type.clone())
+        for e in fn_spec.postconds {
+            let t = check_expr(e, ens_env, sigs, Option.Some(Set.new<str>()), true)?
+            if t != "bool" {
+                fail AxiomError.TypeCheck { msg: "ensures clause in '${fn_spec.name}' must be bool, got $t" }
+            }
+        }
+    }
+
+    specs
+}
+
+/// Type-checks, effect-checks, and lowers `spec_file` + `impl_file` into `Vec<VerifiedFnIR>`.
+pub fn lower_to_vir(spec_file: SpecFile, impl_file: ImplFile) -> Vec<VerifiedFnIR> fails { AxiomError } {
+    let specs = check_spec_file(spec_file)?
+    let sigs: Map<str, FnSig> = Map.new<str, FnSig>()
+    let stds = stdlib_specs()
+    for sname in stds.keys_view() {
+        if stds.lookup(sname) is Option.Some(sf) {
+            let ptypes: Vec<str> = []
+            for p in sf.params { ptypes.push(p.type_name.clone()) }
+            let effs: Set<str> = Set.new<str>()
+            for e in sf.effects { let _ = effs.insert(e.clone()) }
+            sigs.insert(sf.name.clone(), FnSig { param_types: ptypes, ret_type: sf.ret_type.clone(), effects: effs })
+        }
+    }
+    for fn_spec in spec_file.functions {
+        let ptypes: Vec<str> = []
+        for p in fn_spec.params { ptypes.push(p.type_name.clone()) }
+        let effs: Set<str> = Set.new<str>()
+        for e in fn_spec.effects { let _ = effs.insert(e.clone()) }
+        sigs.insert(fn_spec.name.clone(), FnSig { param_types: ptypes, ret_type: fn_spec.ret_type.clone(), effects: effs })
+    }
+
+    let out: Vec<VerifiedFnIR> = []
+    let seen: Set<str> = Set.new<str>()
+
+    for fn_impl in impl_file.functions {
+        if seen.contains(fn_impl.name) {
+            fail AxiomError.TypeCheck { msg: "Duplicate implementation for '${fn_impl.name}'" }
+        }
+        let _ = seen.insert(fn_impl.name.clone())
+
+        let spec = match specs.lookup(fn_impl.name) {
+            Option.Some(s) => s
+            Option.None => fail AxiomError.TypeCheck { msg: "Implementation '${fn_impl.name}' has no spec in .spec.ax" }
+        }
+        if fn_impl.params.len() != spec.params.len() {
+            fail AxiomError.TypeCheck { msg: "Parameter count mismatch for '${fn_impl.name}'" }
+        }
+        for i in 0..fn_impl.params.len() {
+            let ip = fn_impl.params[i].clone()
+            let sp = spec.params[i].clone()
+            if ip.type_name != sp.type_name {
+                fail AxiomError.TypeCheck { msg: "Param type mismatch for '${fn_impl.name}': ${ip.type_name} vs ${sp.type_name}" }
+            }
+            if ip.name != sp.name {
+                fail AxiomError.TypeCheck { msg: "Param name mismatch for '${fn_impl.name}': ${ip.name} vs ${sp.name}" }
+            }
+        }
+        if fn_impl.ret_type != spec.ret_type {
+            fail AxiomError.TypeCheck { msg: "Return type mismatch for '${fn_impl.name}': ${fn_impl.ret_type} vs ${spec.ret_type}" }
+        }
+
+        // Effect subtyping: E_impl <= E_spec
+        let spec_effs: Set<str> = Set.new<str>()
+        for e in spec.effects { let _ = spec_effs.insert(e.clone()) }
+        let impl_effs: Set<str> = Set.new<str>()
+        for e in fn_impl.effects {
+            let _ = impl_effs.insert(e.clone())
+            if !spec_effs.contains(e) {
+                fail AxiomError.TypeCheck {
+                    msg: "Effect violation in '${fn_impl.name}': implementation requires undeclared effect '$e'"
+                }
+            }
+        }
+
+        let param_env: Map<str, str> = Map.new<str, str>()
+        for p in fn_impl.params { param_env.insert(p.name.clone(), p.type_name.clone()) }
+        for r in fn_impl.preconds {
+            let t = check_expr(r, param_env, sigs, Option.Some(Set.new<str>()), true)?
+            if t != "bool" {
+                fail AxiomError.TypeCheck { msg: "impl requires in '${fn_impl.name}' must be bool, got $t" }
+            }
+        }
+        let ens_env = param_env.clone()
+        ens_env.insert("result", fn_impl.ret_type.clone())
+        for e in fn_impl.postconds {
+            let t = check_expr(e, ens_env, sigs, Option.Some(Set.new<str>()), true)?
+            if t != "bool" {
+                fail AxiomError.TypeCheck { msg: "impl ensures in '${fn_impl.name}' must be bool, got $t" }
+            }
+        }
+
+        let ok_ret = check_stmts(fn_impl.body, param_env, fn_impl.ret_type, sigs, impl_effs)?
+        if !ok_ret {
+            fail AxiomError.TypeCheck { msg: "Function '${fn_impl.name}' does not return on all paths" }
+        }
+
+        out.push(VerifiedFnIR {
+            name: fn_impl.name.clone(),
+            params: spec.params.clone(),
+            ret_type: spec.ret_type.clone(),
+            spec_effects: spec.effects.clone(),
+            impl_effects: fn_impl.effects.clone(),
+            modifies: spec.modifies.clone(),
+            preconds: spec.preconds.clone(),
+            postconds: spec.postconds.clone(),
+            impl_preconds: fn_impl.preconds.clone(),
+            impl_postconds: fn_impl.postconds.clone(),
+            body: fn_impl.body.clone(),
+        })
+    }
+
+    out
+}
