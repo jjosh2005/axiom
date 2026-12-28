@@ -548,7 +548,8 @@ def verify_function(
             )
 
         # 2b. Postconditions
-        assert path.return_val is not None
+        if path.return_val is None:
+            raise RuntimeError(f"Internal VC error: path {p_idx} of {fn_ir.name!r} has no return value")
         ens_env = dict(param_vars)
         ens_env["result"] = path.return_val
         for e_idx, ens in enumerate(fn_ir.ensures):

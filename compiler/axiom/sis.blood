@@ -312,9 +312,10 @@ pub fn check_spec_consistency_timeout(
     let param_env: Map<str, str> = Map.new<str, str>()
     let bounds: Vec<str> = []
     for p in fn_spec.params {
-        decls.push((p.name.clone(), smt_sort(p.type_name)))
-        param_env.insert(p.name.clone(), p.name.clone())
-        if p.type_name == "i64" { bounds.push(smt_i64_bounds(p.name)) }
+        let sv = smt_var(p.name)
+        decls.push((sv.clone(), smt_sort(p.type_name)))
+        param_env.insert(p.name.clone(), sv.clone())
+        if p.type_name == "i64" { bounds.push(smt_i64_bounds(sv)) }
     }
 
     let dummy: Vec<SafetyVc> = []
@@ -340,12 +341,13 @@ pub fn check_spec_consistency_timeout(
     }
 
     let post_decls = decls.clone()
-    post_decls.push(("result", smt_sort(fn_spec.ret_type)))
+    let res_sv = smt_var("result")
+    post_decls.push((res_sv.clone(), smt_sort(fn_spec.ret_type)))
     let ens_env = param_env.clone()
-    ens_env.insert("result", "result")
+    ens_env.insert("result", res_sv.clone())
     let post_constraints = pre_constraints.clone()
     if fn_spec.ret_type == "i64" {
-        post_constraints.push(smt_i64_bounds("result"))
+        post_constraints.push(smt_i64_bounds(res_sv))
     }
     for e in fn_spec.postconds {
         post_constraints.push(expr_to_smt(e, ens_env, false, mut dummy))
@@ -472,10 +474,10 @@ pub fn check_refinement(
     let new_env: Map<str, str> = Map.new<str, str>()
     let bounds: Vec<str> = []
     for i in 0..old_spec.params.len() {
-        let shared = old_spec.params[i].name.clone()
+        let shared = smt_var(old_spec.params[i].name)
         let ty = old_spec.params[i].type_name.clone()
         decls.push((shared.clone(), smt_sort(ty)))
-        old_env.insert(shared.clone(), shared.clone())
+        old_env.insert(old_spec.params[i].name.clone(), shared.clone())
         new_env.insert(new_spec.params[i].name.clone(), shared.clone())
         if ty == "i64" { bounds.push(smt_i64_bounds(shared)) }
     }
@@ -502,11 +504,12 @@ pub fn check_refinement(
 
     // 5. Conditional postcondition strengthening: bounds && P_old && Q_new => Q_old
     let post_decls = decls.clone()
-    post_decls.push(("result", smt_sort(old_spec.ret_type)))
+    let res_sv = smt_var("result")
+    post_decls.push((res_sv.clone(), smt_sort(old_spec.ret_type)))
     let old_ens_env = old_env.clone()
-    old_ens_env.insert("result", "result")
+    old_ens_env.insert("result", res_sv.clone())
     let new_ens_env = new_env.clone()
-    new_ens_env.insert("result", "result")
+    new_ens_env.insert("result", res_sv.clone())
 
     let q_old_list: Vec<str> = []
     for e in old_spec.postconds { q_old_list.push(expr_to_smt(e, old_ens_env, false, mut dummy)) }
@@ -516,7 +519,7 @@ pub fn check_refinement(
     let q_new = smt_and_all(q_new_list)
 
     let post_assums = bounds.clone()
-    if old_spec.ret_type == "i64" { post_assums.push(smt_i64_bounds("result")) }
+    if old_spec.ret_type == "i64" { post_assums.push(smt_i64_bounds(res_sv)) }
     post_assums.push(p_old)
     post_assums.push(q_new)
     let post_check = check_validity_smt(post_decls, post_assums, q_old, "postcondition_strengthening", force_unknown)?

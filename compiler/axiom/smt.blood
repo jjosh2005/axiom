@@ -64,6 +64,12 @@ pub fn smt_sort(type_name: str) -> str {
     if type_name == "bool" { "Bool" } else { "Int" }
 }
 
+/// Namespaces user identifiers in SMT-LIB2 so reserved SMT keywords (`and`, `div`, `ite`, `assert`, etc.)
+/// can never collide with or inject into SMT-LIB2 syntax.
+pub fn smt_var(name: str) -> str {
+    "ax_v_$name"
+}
+
 pub struct SafetyVc {
     pub label: str
     pub goal: str
@@ -105,7 +111,7 @@ pub fn expr_to_smt_ctx(
         AxiomExpr.BoolLit { value } => if value { "true" } else { "false" }
         AxiomExpr.Var { name } => match env.lookup(name) {
             Option.Some(mapped) => mapped
-            Option.None => name.clone()
+            Option.None => smt_var(name)
         }
         AxiomExpr.Unary { op, operand } => {
             let v = expr_to_smt_ctx(operand, env, check_overflow, mut safety, mut call_ctx)
@@ -413,7 +419,7 @@ priv fn exec_stmts_from(
             let then_ctx = call_ctx.clone()
             let then_conds = path_conds.clone()
             then_conds.push(cond_smt.clone())
-            let then_paths = exec_stmts_from(then_body, 0, env.clone(), then_conds, stamped.clone(), check_overflow, mut then_ctx)
+            let then_paths = exec_stmts_from(then_body, 0, env, then_conds, stamped, check_overflow, mut then_ctx)
             for p in then_paths {
                 if p.return_val is Option.Some {
                     results.push(p.clone())
@@ -424,7 +430,7 @@ priv fn exec_stmts_from(
                         call_decls: p.call_decls.clone(),
                         call_assums: p.call_assums.clone(),
                     }
-                    for cont in exec_stmts_from(stmts, idx + 1, env.clone(), p.path_conds.clone(), p.safety_vcs.clone(), check_overflow, mut cont_ctx) {
+                    for cont in exec_stmts_from(stmts, idx + 1, env, p.path_conds, p.safety_vcs, check_overflow, mut cont_ctx) {
                         results.push(cont.clone())
                     }
                 }
@@ -433,7 +439,7 @@ priv fn exec_stmts_from(
             let else_ctx = call_ctx.clone()
             let else_conds = path_conds.clone()
             else_conds.push("(not $cond_smt)")
-            let else_paths = exec_stmts_from(else_body, 0, env.clone(), else_conds, stamped, check_overflow, mut else_ctx)
+            let else_paths = exec_stmts_from(else_body, 0, env, else_conds, stamped, check_overflow, mut else_ctx)
             for p in else_paths {
                 if p.return_val is Option.Some {
                     results.push(p.clone())
@@ -444,7 +450,7 @@ priv fn exec_stmts_from(
                         call_decls: p.call_decls.clone(),
                         call_assums: p.call_assums.clone(),
                     }
-                    for cont in exec_stmts_from(stmts, idx + 1, env.clone(), p.path_conds.clone(), p.safety_vcs.clone(), check_overflow, mut cont_ctx) {
+                    for cont in exec_stmts_from(stmts, idx + 1, env, p.path_conds, p.safety_vcs, check_overflow, mut cont_ctx) {
                         results.push(cont.clone())
                     }
                 }
@@ -651,10 +657,11 @@ pub fn verify_function_configured(
     let base_assumptions: Vec<str> = []
 
     for p in fn_ir.params {
-        decls.push((p.name.clone(), smt_sort(p.type_name)))
-        param_env.insert(p.name.clone(), p.name.clone())
+        let sv = smt_var(p.name)
+        decls.push((sv.clone(), smt_sort(p.type_name)))
+        param_env.insert(p.name.clone(), sv.clone())
         if p.type_name == "i64" {
-            base_assumptions.push(smt_i64_bounds(p.name))
+            base_assumptions.push(smt_i64_bounds(sv))
         }
     }
 

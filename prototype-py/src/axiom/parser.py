@@ -189,10 +189,14 @@ def tokenize(source: str) -> List[Token]:
     return tokens
 
 
+MAX_PARSE_DEPTH = 64
+
+
 class Parser:
     def __init__(self, tokens: List[Token]) -> None:
         self.tokens = tokens
         self.pos = 0
+        self.depth = 0
 
     def peek(self, offset: int = 0) -> Token:
         idx = min(self.pos + offset, len(self.tokens) - 1)
@@ -336,12 +340,18 @@ class Parser:
         )
 
     def parse_block(self) -> Tuple[Stmt, ...]:
-        self.expect("LBRACE")
-        stmts: List[Stmt] = []
-        while self.peek().kind != "RBRACE":
-            stmts.append(self.parse_stmt())
-        self.expect("RBRACE")
-        return tuple(stmts)
+        if self.depth >= MAX_PARSE_DEPTH:
+            raise ParseError(f"Maximum block nesting depth ({MAX_PARSE_DEPTH}) exceeded")
+        self.depth += 1
+        try:
+            self.expect("LBRACE")
+            stmts: List[Stmt] = []
+            while self.peek().kind != "RBRACE":
+                stmts.append(self.parse_stmt())
+            self.expect("RBRACE")
+            return tuple(stmts)
+        finally:
+            self.depth -= 1
 
     def parse_stmt(self) -> Stmt:
         tok = self.peek()
@@ -384,7 +394,13 @@ class Parser:
     # --- Expressions (precedence climbing) ---
 
     def parse_expr(self) -> Expr:
-        return self.parse_implies()
+        if self.depth >= MAX_PARSE_DEPTH:
+            raise ParseError(f"Maximum expression nesting depth ({MAX_PARSE_DEPTH}) exceeded")
+        self.depth += 1
+        try:
+            return self.parse_implies()
+        finally:
+            self.depth -= 1
 
     def parse_implies(self) -> Expr:
         left = self.parse_or()
@@ -450,6 +466,9 @@ class Parser:
     def parse_unary(self) -> Expr:
         tok = self.match("MINUS", "BANG")
         if tok:
+            if tok.value == "-" and self.peek().kind == "INT" and self.peek().value == "9223372036854775808":
+                self.advance()
+                return IntLit(I64_MIN)
             operand = self.parse_unary()
             if tok.value == "-" and isinstance(operand, IntLit) and operand.value != I64_MIN:
                 return IntLit(-operand.value)
@@ -460,7 +479,10 @@ class Parser:
         tok = self.peek()
         if tok.kind == "INT":
             self.advance()
-            return IntLit(int(tok.value))
+            val = int(tok.value)
+            if val > I64_MAX:
+                raise ParseError(f"Integer literal {val} overflows i64 at {tok.line}:{tok.col}")
+            return IntLit(val)
         if tok.kind == "TRUE":
             self.advance()
             return BoolLit(True)

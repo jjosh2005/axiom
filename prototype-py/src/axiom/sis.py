@@ -564,6 +564,8 @@ def validate_proof_artifact(
     all_impls = {fn.name: fn for fn in impl_file.functions}
     fn_entries = manifest.get("functions", {})
 
+    if not all_impls:
+        errors.append("Implementation file contains no functions to validate.")
     for name, fn_impl in all_impls.items():
         if name not in fn_entries:
             errors.append(f"Function {name!r} missing from proof artifact.")

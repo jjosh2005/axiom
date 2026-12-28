@@ -1,0 +1,369 @@
+/// Massive native Blood fuzzing, differential soundness, and SIS security red-team suite.
+/// Run with: `blood test compiler/axiom/axiom_fuzz_security_tests.blood`
+/// Or fuzz intensively: `blood test --trials 100 compiler/axiom/axiom_fuzz_security_tests.blood`
+namespace blood.axiom;
+
+// --- 1. Property-Based Parser Crash & DoS Fuzzing (std.Tape) ---
+
+priv fn pick_token(mut random: std.Tape) -> str {
+    let vocab: [str; 32] = [
+        "spec", "fn", "let", "if", "else", "return", "true", "false",
+        "needs", "modifies", "requires", "ensures", "mut", "version",
+        "(", ")", "{", "}", ",", ":", ";", "+", "-", "*", "/", "%",
+        "<", "==", "&&", "||", "=>", "i64",
+    ]
+    let idx = random.pick(32u64)
+    vocab[idx].clone()
+}
+
+test "fuzz: parser never traps on random token soup" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let count = random.pick(30u64) + 1u64
+    let parts: Vec<str> = []
+    for _ in 0..count {
+        parts.push(pick_token(mut random))
+    }
+    let src = std.text.join(parts, " ")
+    let _ = match try parse_spec(src) {
+        .Ok(sf) => {
+            let _ = try check_spec_file(sf)
+            true
+        }
+        .Err(_) => false
+    }
+    let _ = try parse_impl(src)
+}
+
+test "security: parser rejects deep nesting DoS cleanly instead of stack overflow" {
+    let expr: str = "x"
+    for _ in 0..300u64 {
+        expr = "($expr)"
+    }
+    let src = "spec fn f(x: i64) -> i64 ensures { result == $expr }"
+    let rejected = match try parse_spec(src) {
+        .Ok(_) => false
+        .Err(AxiomError.Parse { .. }) => true
+        .Err(_) => false
+    }
+    assert rejected
+}
+
+test "security: parser handles extreme integers and rejects out-of-range literals" {
+    // Valid I64_MIN literal
+    let sf = parse_spec("spec fn f() -> i64 ensures { result == -9223372036854775808 }")?
+    assert sf.functions.len() == 1
+
+    // Out-of-range positive 9223372036854775808 must be rejected
+    let big_rejected = match try parse_spec("spec fn f() -> i64 ensures { result == 9223372036854775808 }") {
+        .Ok(_) => false
+        .Err(AxiomError.Parse { .. }) => true
+        .Err(_) => false
+    }
+    assert big_rejected
+
+    // Unterminated string literal must fail cleanly
+    let str_rejected = match try parse_spec("spec fn f() -> i64 version \"1.0") {
+        .Ok(_) => false
+        .Err(AxiomError.Parse { .. }) => true
+        .Err(_) => false
+    }
+    assert str_rejected
+}
+
+// --- 2. SMT-LIB2 Keyword Injection & Stdlib Collision Attacks ---
+
+test "security: SMT-LIB2 reserved keywords as parameter names cannot break or inject Z3" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } {
+        let spec = parse_spec("""
+spec fn kw_safe(and: i64, div: i64, ite: i64, assert: i64) -> i64
+    requires {
+        and >= 0 && and <= 100
+        div >= 0 && div <= 100
+        ite >= 0 && ite <= 100
+        assert >= 0 && assert <= 100
+    }
+    ensures { result == and + div + ite + assert }
+""")?
+        let impl_f = parse_impl("""
+fn kw_safe(and: i64, div: i64, ite: i64, assert: i64) -> i64 {
+    return and + div + ite + assert
+}
+""")?
+        let vir = lower_to_vir(spec, impl_f)?
+        let vr = verify_function_with_specs(vir[0].clone(), check_spec_file(spec)?, false)?
+        assert vr.status == VerifyStatus.Verified
+    }
+}
+
+test "security: user spec cannot redefine or shadow built-in stdlib functions" {
+    let collide_spec = parse_spec("""
+spec fn net_udp_bind_check(port: i64) -> i64
+    ensures { result == 0 }
+""")?
+    let rejected = match try check_spec_file(collide_spec) {
+        .Ok(_) => false
+        .Err(AxiomError.TypeCheck { .. }) => true
+        .Err(_) => false
+    }
+    assert rejected
+}
+
+// --- 3. Differential Soundness Fuzzing (Z3 SMT vs. Real Native x86-64 Blood Arithmetic) ---
+
+@overflow(wrap)
+priv fn splitmix64_next(mut state: u64) -> u64 {
+    state = state + 0x9e3779b97f4a7c15u64
+    let z = state
+    z = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31u64)
+}
+
+test "fuzz: differential soundness of truncating division & modulo against native x86-64 Blood (12 random cases)" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } {
+        let rng: u64 = 0x517cc1b727220a95u64
+        for _ in 0..12u64 {
+            let r1 = splitmix64_next(mut rng)
+            let r2 = splitmix64_next(mut rng)
+            let r3 = splitmix64_next(mut rng)
+            let a_raw: i64 = (r1 % 2001u64).to_i64() - 1000i64
+            let b_mag: i64 = (r2 % 999u64).to_i64() + 1i64
+            let b_raw: i64 = if (r3 & 1u64) == 0u64 { b_mag } else { -b_mag }
+
+            let expected_q: i64 = a_raw / b_raw
+            let expected_r: i64 = a_raw % b_raw
+
+            let sa: str = ""
+            std.text.push_i64(mut sa, a_raw)
+            let sb: str = ""
+            std.text.push_i64(mut sb, b_raw)
+            let sq: str = ""
+            std.text.push_i64(mut sq, expected_q)
+            let sr: str = ""
+            std.text.push_i64(mut sr, expected_r)
+
+            let spec = parse_spec("spec fn d() -> i64 ensures { result == $sq }\nspec fn m() -> i64 ensures { result == $sr }\n")?
+            let impl_f = parse_impl("fn d() -> i64 { return $sa / $sb }\nfn m() -> i64 { return $sa % $sb }\n")?
+            let vir = lower_to_vir(spec, impl_f)?
+            let all_specs = check_spec_file(spec)?
+            assert verify_function_with_specs(vir[0].clone(), all_specs, false)?.status == VerifyStatus.Verified
+            assert verify_function_with_specs(vir[1].clone(), all_specs, false)?.status == VerifyStatus.Verified
+        }
+    }
+}
+
+// --- 4. Arithmetic Overflow Boundary Torture Matrix ---
+
+test "soundness: comprehensive i64 overflow and division-by-zero torture matrix" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } {
+        let refute_specs: Vec<str> = [
+            "spec fn f() -> i64 ensures { result >= 0 }",
+            "spec fn f() -> i64 ensures { result <= 0 }",
+            "spec fn f() -> i64 ensures { result >= 0 }",
+            "spec fn f() -> i64 ensures { result >= 0 }",
+            "spec fn f() -> i64 ensures { result >= 0 }",
+            "spec fn f() -> i64 ensures { result == 0 }",
+            "spec fn f() -> i64 ensures { result == 0 }",
+            "spec fn f() -> i64 ensures { result > 0 }",
+        ]
+        let refute_impls: Vec<str> = [
+            "fn f() -> i64 { return i64::MAX + 1 }",
+            "fn f() -> i64 { return i64::MIN - 1 }",
+            "fn f() -> i64 { return i64::MIN / -1 }",
+            "fn f() -> i64 { return i64::MIN * -1 }",
+            "fn f() -> i64 { return -i64::MIN }",
+            "fn f() -> i64 { return 1 / 0 }",
+            "fn f() -> i64 { return 1 % 0 }",
+            "fn f() -> i64 { return 10000000000 * 10000000000 }",
+        ]
+        for i in 0..refute_specs.len() {
+            let sf = parse_spec(refute_specs[i].clone())?
+            let im = parse_impl(refute_impls[i].clone())?
+            let vr = verify_function_with_specs(lower_to_vir(sf, im)?[0].clone(), check_spec_file(sf)?, false)?
+            assert vr.status == VerifyStatus.Refuted
+        }
+
+        // Exact tight safe boundaries must VERIFY
+        let ok_specs: Vec<str> = [
+            "spec fn f() -> i64 ensures { result == i64::MAX }",
+            "spec fn f() -> i64 ensures { result == i64::MIN }",
+            "spec fn f() -> i64 ensures { result == i64::MAX }",
+        ]
+        let ok_impls: Vec<str> = [
+            "fn f() -> i64 { return (i64::MAX - 1) + 1 }",
+            "fn f() -> i64 { return (i64::MIN + 1) - 1 }",
+            "fn f() -> i64 { return -(i64::MIN + 1) }",
+        ]
+        for i in 0..ok_specs.len() {
+            let sf = parse_spec(ok_specs[i].clone())?
+            let im = parse_impl(ok_impls[i].clone())?
+            let vr = verify_function_with_specs(lower_to_vir(sf, im)?[0].clone(), check_spec_file(sf)?, false)?
+            assert vr.status == VerifyStatus.Verified
+        }
+    }
+}
+
+// --- 5. Control Flow, IfExpr Branch Isolation, Short-Circuit || / => & Multi-Hop Calls ---
+
+test "soundness: IfExpr branch isolation and short-circuit || and => guards" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } {
+        // Short-circuit `||`: `b == 0 || a / b >= 0` is safe when `a != i64::MIN || b != -1`
+        let or_spec = parse_spec("""
+spec fn or_guard(a: i64, b: i64) -> bool
+    requires { a > i64::MIN }
+    ensures { result == true || result == false }
+""")?
+        let or_impl = parse_impl("""
+fn or_guard(a: i64, b: i64) -> bool {
+    return b == 0 || a / b >= 0
+}
+""")?
+        assert verify_function_with_specs(lower_to_vir(or_spec, or_impl)?[0].clone(), check_spec_file(or_spec)?, false)?.status == VerifyStatus.Verified
+
+        // IfExpr branch isolation: callee in `then` branch cannot justify division in `else` branch!
+        let iso_spec = parse_spec("""
+spec fn ensure_nz(x: i64) -> i64
+    ensures { x != 0 && result == 1 }
+spec fn iso_test(flag: bool, x: i64) -> i64
+    ensures { result >= i64::MIN }
+""")?
+        let iso_impl = parse_impl("""
+fn ensure_nz(x: i64) -> i64 { return 1 }
+fn iso_test(flag: bool, x: i64) -> i64 {
+    return if flag { ensure_nz(x) } else { 10 / x }
+}
+""")?
+        let iso_vir = lower_to_vir(iso_spec, iso_impl)?
+        assert verify_function_with_specs(iso_vir[1].clone(), check_spec_file(iso_spec)?, false)?.status == VerifyStatus.Refuted
+    }
+}
+
+// --- 6. SIS Cryptographic Tampering, Replay, Escalation & Refinement Calculus Matrix ---
+
+test "security: SIS cryptographic tampering, replay, escalation, and capability sandbox attacks" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let cfg = default_config()
+        let spec = parse_spec("""
+spec fn add1(x: i64) -> i64
+    version "1.0"
+    requires { x < i64::MAX }
+    ensures { result == x + 1 }
+spec fn sub1(x: i64) -> i64
+    version "1.0"
+    requires { x > i64::MIN }
+    ensures { result == x - 1 }
+""")?
+        let impl_f = parse_impl("""
+fn add1(x: i64) -> i64 { return x + 1 }
+fn sub1(x: i64) -> i64 { return x - 1 }
+""")?
+        let _ = approve_spec_file_with_config(spec, "atk.sis.lock", "owner", cfg)?
+        let all_specs = check_spec_file(spec)?
+        let vir = lower_to_vir(spec, impl_f)?
+        let r0 = verify_function_with_specs(vir[0].clone(), all_specs, false)?
+        let r1 = verify_function_with_specs(vir[1].clone(), all_specs, false)?
+        let manifest = write_proof_artifact_with_config(spec, impl_f, [r0, r1], "atk.proof.json", cfg, [])?
+        assert validate_proof_artifact_with_config(spec, impl_f, "atk.sis.lock", "atk.proof.json", cfg)?.valid
+
+        // Attack 1: Bit-flip proof_hash
+        let bad_hash = if manifest.proof_hash.starts_with("0") {
+            "1${manifest.proof_hash[1u64..manifest.proof_hash.len()]}"
+        } else {
+            "0${manifest.proof_hash[1u64..manifest.proof_hash.len()]}"
+        }
+        let m_flip = ProofManifest { body: manifest.body.clone(), proof_hash: bad_hash }
+        std.sys.write_text("atk.proof.json", std.json.encode(m_flip))?
+        assert !validate_proof_artifact_with_config(spec, impl_f, "atk.sis.lock", "atk.proof.json", cfg)?.valid
+
+        // Attack 2: Drop `sub1` from proof manifest while recomputing proof_hash (forged partial proof)
+        let partial_body = ProofManifestBody {
+            format_version: manifest.body.format_version.clone(),
+            verifier_version: manifest.body.verifier_version.clone(),
+            solver_version: manifest.body.solver_version.clone(),
+            config_hash: manifest.body.config_hash.clone(),
+            verification_level: "Contracted",
+            overall_status: "Verified",
+            trusted_assumptions: [],
+            functions: [manifest.body.functions[0].clone()],
+        }
+        let m_partial = ProofManifest { body: partial_body.clone(), proof_hash: sha256_hex(std.json.encode(partial_body)) }
+        std.sys.write_text("atk.proof.json", std.json.encode(m_partial))?
+        assert !validate_proof_artifact_with_config(spec, impl_f, "atk.sis.lock", "atk.proof.json", cfg)?.valid
+
+        // Attack 3: Forge overall_status="Verified" with empty config_hash
+        let stripped_body = ProofManifestBody {
+            format_version: manifest.body.format_version.clone(),
+            verifier_version: manifest.body.verifier_version.clone(),
+            solver_version: manifest.body.solver_version.clone(),
+            config_hash: "",
+            verification_level: "Contracted",
+            overall_status: "Verified",
+            trusted_assumptions: [],
+            functions: manifest.body.functions.clone(),
+        }
+        let m_stripped = ProofManifest { body: stripped_body.clone(), proof_hash: sha256_hex(std.json.encode(stripped_body)) }
+        std.sys.write_text("atk.proof.json", std.json.encode(m_stripped))?
+        assert !validate_proof_artifact_with_config(spec, impl_f, "atk.sis.lock", "atk.proof.json", cfg)?.valid
+
+        // Attack 4: Restore valid proof, then validate against empty impl file -> REJECTED
+        std.sys.write_text("atk.proof.json", std.json.encode(manifest))?
+        let empty_impl = parse_impl("")?
+        assert !validate_proof_artifact_with_config(spec, empty_impl, "atk.sis.lock", "atk.proof.json", cfg)?.valid
+
+        // Attack 5: Changing ANY axiom.json knob invalidates config_hash
+        let cfg_timeout = AxiomConfig { solver_timeout_ms: 1000u64 }
+        let cfg_lib = AxiomConfig { verify_libraries: false }
+        let cfg_cons = AxiomConfig { check_consistency: false }
+        let cfg_eff = AxiomConfig { allow_effects: ["Console"] }
+        assert config_hash(cfg) != config_hash(cfg_timeout)
+        assert config_hash(cfg) != config_hash(cfg_lib)
+        assert config_hash(cfg) != config_hash(cfg_cons)
+        assert config_hash(cfg) != config_hash(cfg_eff)
+
+        // Attack 6: Disallowing stdlib trust boundaries blocks stdlib calls
+        let net_spec = parse_spec("spec fn p() -> i64 needs { Network } ensures { result == 0 || result == -1 }")?
+        let net_impl = parse_impl("fn p() -> i64 needs { Network } { return net_udp_bind_check(0) }")?
+        let cfg_no_std = AxiomConfig { allow_stdlib_trust_boundaries: false }
+        let std_blocked = match try collect_stdlib_assumptions(lower_to_vir(net_spec, net_impl)?, cfg_no_std) {
+            .Ok(_) => false
+            .Err(AxiomError.TypeCheck { .. }) => true
+            .Err(_) => false
+        }
+        assert std_blocked
+    }
+}
+
+test "soundness: refinement calculus matrix (De Morgan, effect/frame shrinking vs expansion)" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } {
+        // Equivalent De Morgan + shrunk effects + shrunk modifies -> ACCEPTED
+        let old_s = parse_spec("""
+spec fn f(mut a: i64, mut b: i64) -> i64
+    needs { Clock, Network }
+    modifies { a, b }
+    requires { !(a <= 0 || b <= 0) }
+    ensures { result > 0 }
+""")?
+        let new_s = parse_spec("""
+spec fn f(mut x: i64, mut y: i64) -> i64
+    needs { Clock }
+    modifies { x }
+    requires { x > 0 && y > 0 }
+    ensures { result >= 10 }
+""")?
+        let r_ok = check_refinement(old_s.functions[0].clone(), new_s.functions[0].clone(), false)?
+        assert r_ok.is_refinement
+        assert r_ok.status == VerifyStatus.Verified
+
+        // Expanded modifies frame -> REJECTED
+        let expand_mod = parse_spec("""
+spec fn f(mut x: i64, mut y: i64) -> i64
+    needs { Clock }
+    modifies { x, y }
+    requires { x > 0 && y > 0 }
+    ensures { result >= 10 }
+""")?
+        let r_mod_bad = check_refinement(new_s.functions[0].clone(), expand_mod.functions[0].clone(), false)?
+        assert !r_mod_bad.is_refinement
+        assert r_mod_bad.status == VerifyStatus.Refuted
+    }
+}

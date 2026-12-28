@@ -198,6 +198,9 @@ pub fn check_spec_file(spec_file: SpecFile) -> Map<str, FnSpec> fails { AxiomErr
     }
 
     for fn_spec in spec_file.functions {
+        if is_stdlib_fn(fn_spec.name) {
+            fail AxiomError.TypeCheck { msg: "Cannot redefine built-in stdlib function '${fn_spec.name}'" }
+        }
         if specs.contains(fn_spec.name) {
             fail AxiomError.TypeCheck { msg: "Duplicate specification for '${fn_spec.name}'" }
         }

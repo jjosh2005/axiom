@@ -78,7 +78,7 @@ pub fn load_config(path: str) -> AxiomConfig needs { std.sys.Fs } fails { AxiomE
         fail AxiomError.Io { msg: "Config file not found: $resolved" }
     }
     let raw = try { std.sys.Fs.read_text(resolved)? } catch {
-        std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Cannot read config '$path'" }
+        std.sys.IoError { path: err_path, .. } => fail AxiomError.Io { msg: "Cannot read config '$err_path'" }
         std.Malformed {} => fail AxiomError.Io { msg: "Invalid UTF-8 in config '$resolved'" }
     }
     try { std.json.decode<AxiomConfig>(raw)? } catch {
@@ -94,7 +94,7 @@ pub fn write_default_config(path: str) -> (AxiomConfig, str) needs { std.sys.Fs 
         std.json.Bad { .. } => raw
     }
     try { std.sys.write_text(path, "$pretty\n")? } catch {
-        std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Failed writing config '$path'" }
+        std.sys.IoError { path: err_path, .. } => fail AxiomError.Io { msg: "Failed writing config '$err_path'" }
     }
     let h = config_hash(cfg)
     (cfg, h)

@@ -172,9 +172,12 @@ priv fn tokenize(source: str) -> Vec<Token> fails { AxiomError } {
     tokens
 }
 
+priv const MAX_PARSE_DEPTH: u64 = 128u64
+
 priv struct Parser {
     priv tokens: Vec<Token>
     priv pos: u64 = 0
+    priv depth: u64 = 0
 }
 
 priv fn peek(p: Parser) -> Token {
@@ -330,12 +333,17 @@ priv fn parse_fn_impl(mut p: Parser) -> FnImpl fails { AxiomError } {
 }
 
 priv fn parse_block(mut p: Parser) -> Vec<AxiomStmt> fails { AxiomError } {
+    if p.depth >= MAX_PARSE_DEPTH {
+        fail AxiomError.Parse { msg: "Maximum block nesting depth ($MAX_PARSE_DEPTH) exceeded" }
+    }
+    p.depth = p.depth + 1
     let _ = expect(mut p, "LBRACE")?
     let stmts: Vec<AxiomStmt> = []
     while peek(p).kind != "RBRACE" {
         stmts.push(parse_stmt(mut p)?)
     }
     let _ = expect(mut p, "RBRACE")?
+    p.depth = p.depth - 1
     stmts
 }
 
@@ -384,7 +392,13 @@ priv fn parse_stmt(mut p: Parser) -> AxiomStmt fails { AxiomError } {
 }
 
 priv fn parse_expr(mut p: Parser) -> AxiomExpr fails { AxiomError } {
-    parse_implies(mut p)?
+    if p.depth >= MAX_PARSE_DEPTH {
+        fail AxiomError.Parse { msg: "Maximum expression nesting depth ($MAX_PARSE_DEPTH) exceeded" }
+    }
+    p.depth = p.depth + 1
+    let res = parse_implies(mut p)?
+    p.depth = p.depth - 1
+    res
 }
 
 priv fn parse_implies(mut p: Parser) -> AxiomExpr fails { AxiomError } {

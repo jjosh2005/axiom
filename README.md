@@ -38,7 +38,8 @@ axiom/
 │       ├── stdlib.blood          # Contracted Console/Network/FS/Clock/Threading/Process bindings
 │       ├── sis.blood             # Merkle hashing, .sis.lock, refinement, .proof.json, CLI
 │       ├── codegen.blood         # Fail-closed Axiom -> Blood -> LLVM native executable lowering
-│       ├── axiom_tests.blood     # 10 native Blood + Z3 acceptance tests
+│       ├── axiom_tests.blood     # 13 native Blood + Z3 acceptance tests
+│       ├── axiom_fuzz_security_tests.blood # 10 property-fuzz, differential soundness & security red-team tests
 │       └── axiom_vm_tests.blood  # 4 pure-Blood BIR VM tests (zero Clang required)
 ├── patches/
 │   └── blood-driver.patch        # Wires `blood axiom` into anomalyco/blood's CLI driver
@@ -250,14 +251,17 @@ Axiom exposes contracted stdlib functions backed by Blood's native `std.sys.*`. 
 ## Running the Test Suites
 
 ```powershell
-# 1. Native Blood + live Z3 acceptance tests (10 tests):
+# 1. Native Blood + live Z3 acceptance tests (13 tests):
 cd blood-fork
 .\.blood-bin\bin\blood.exe test compiler\axiom\axiom_tests.blood
 
-# 2. Pure-Blood BIR VM tests (4 tests, no Clang required):
+# 2. Blood property fuzzing, differential soundness & security red-team suite (10 tests):
+.\.blood-bin\bin\blood.exe test compiler\axiom\axiom_fuzz_security_tests.blood
+
+# 3. Pure-Blood BIR VM tests (4 tests, no Clang required):
 .\.blood-bin\bin\blood.exe test --engine vm compiler\axiom\axiom_vm_tests.blood
 
-# 3. Python + Z3 prototype acceptance tests (12 tests):
+# 4. Python + Z3 acceptance & Hypothesis fuzz/security suite (25 tests):
 cd ..\prototype-py
 $env:PYTHONPATH = "src"
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v

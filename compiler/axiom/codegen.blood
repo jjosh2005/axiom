@@ -185,7 +185,7 @@ pub fn build_verified_native(
     let blood_src = emit_blood_program(vir_fns, entry_fn)?
 
     if emit_blood_path != "" {
-        try { std.sys.write_text(emit_blood_path, blood_src.clone())? } catch {
+        try { std.sys.write_text(emit_blood_path, blood_src)? } catch {
             std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Failed writing emitted Blood source '$path'" }
         }
     }
@@ -232,7 +232,9 @@ pub fn build_verified_native(
     }
     if (try std.path.parent(out_path)) is .Ok(parent_dir) {
         if parent_dir != "" && parent_dir != "." {
-            let _ = try std.sys.Fs.make_dir_all(parent_dir)
+            try { std.sys.Fs.make_dir_all(parent_dir)? } catch {
+                std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Failed creating output dir '$path'" }
+            }
         }
     }
     try { std.sys.Fs.write(out_path, bin_bytes)? } catch {
