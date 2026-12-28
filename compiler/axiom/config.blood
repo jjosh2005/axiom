@@ -6,6 +6,7 @@ namespace blood.axiom;
 pub struct AxiomConfig {
     pub verify_libraries: bool = true
     pub require_approval_lock: bool = true
+    pub require_signed_approvals: bool = false
     pub check_consistency: bool = true
     pub check_overflow: bool = true
     pub solver_timeout_ms: u64 = 5000u64
@@ -36,7 +37,7 @@ pub fn config_hash(cfg: AxiomConfig) -> str {
     let effs = sorted_unique(cfg.allow_effects)
     let t_str: str = ""
     std.text.push_u64(mut t_str, cfg.solver_timeout_ms)
-    let canonical = "verify_libraries=${bool_tag(cfg.verify_libraries)}|require_approval_lock=${bool_tag(cfg.require_approval_lock)}|check_consistency=${bool_tag(cfg.check_consistency)}|check_overflow=${bool_tag(cfg.check_overflow)}|solver_timeout_ms=$t_str|allow_effects=${std.text.join(effs, ",")}|allow_stdlib_trust_boundaries=${bool_tag(cfg.allow_stdlib_trust_boundaries)}"
+    let canonical = "verify_libraries=${bool_tag(cfg.verify_libraries)}|require_approval_lock=${bool_tag(cfg.require_approval_lock)}|require_signed_approvals=${bool_tag(cfg.require_signed_approvals)}|check_consistency=${bool_tag(cfg.check_consistency)}|check_overflow=${bool_tag(cfg.check_overflow)}|solver_timeout_ms=$t_str|allow_effects=${std.text.join(effs, ",")}|allow_stdlib_trust_boundaries=${bool_tag(cfg.allow_stdlib_trust_boundaries)}"
     sha256_hex(canonical)
 }
 

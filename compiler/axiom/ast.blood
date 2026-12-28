@@ -1,9 +1,9 @@
-/// Axiom v0.2 AST and error types, implemented in Blood under `namespace blood.axiom;`.
+/// Axiom v0.3 AST and error types, implemented in Blood under `namespace blood.axiom;`.
 namespace blood.axiom;
 
 pub const AXIOM_I64_MIN: i64 = -9223372036854775807i64 - 1i64
 pub const AXIOM_I64_MAX: i64 = 9223372036854775807i64
-pub const AXIOM_VERIFIER_VERSION: str = "0.2.0-blood"
+pub const AXIOM_VERIFIER_VERSION: str = "0.3.0-blood"
 
 /// Structured error for Axiom parsing, type checking, verification, and SIS operations.
 pub enum AxiomError {
@@ -12,6 +12,7 @@ pub enum AxiomError {
     Io { msg: str }
     Json { msg: str }
     Solver { msg: str }
+    Governance { msg: str }
 }
 
 /// Expressions in Axiom specifications and implementations.

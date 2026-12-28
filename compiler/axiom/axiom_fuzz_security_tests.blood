@@ -255,7 +255,7 @@ fn sub1(x: i64) -> i64 { return x - 1 }
             solver_version: manifest.body.solver_version.clone(),
             config_hash: manifest.body.config_hash.clone(),
             verification_level: "Contracted",
-            overall_status: "Verified",
+            overall_status: "SolverVerified",
             trusted_assumptions: [],
             functions: [manifest.body.functions[0].clone()],
         }
@@ -263,14 +263,14 @@ fn sub1(x: i64) -> i64 { return x - 1 }
         std.sys.write_text("atk.proof.json", std.json.encode(m_partial))?
         assert !validate_proof_artifact_with_config(spec, impl_f, "atk.sis.lock", "atk.proof.json", cfg)?.valid
 
-        // Attack 3: Forge overall_status="Verified" with empty config_hash
+        // Attack 3: Forge overall_status="SolverVerified" with empty config_hash
         let stripped_body = ProofManifestBody {
             format_version: manifest.body.format_version.clone(),
             verifier_version: manifest.body.verifier_version.clone(),
             solver_version: manifest.body.solver_version.clone(),
             config_hash: "",
             verification_level: "Contracted",
-            overall_status: "Verified",
+            overall_status: "SolverVerified",
             trusted_assumptions: [],
             functions: manifest.body.functions.clone(),
         }

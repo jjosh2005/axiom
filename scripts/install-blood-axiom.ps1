@@ -3,7 +3,7 @@
 .SYNOPSIS
     Installs and builds the Blood+Axiom native compiler (`blood-axiom.exe`) on Windows.
 .DESCRIPTION
-    1. Clones anomalyco/blood into .\blood-fork (if not already present)
+    1. Fetches the pinned anomalyco/blood commit into .\blood-fork (if not already present)
     2. Copies compiler\axiom\*.blood into blood-fork\compiler\axiom\
     3. Applies patches\blood-driver.patch to wire `blood axiom` into Blood's driver
     4. Installs the Blood seed toolchain into blood-fork\.blood-bin
@@ -19,12 +19,19 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+$BloodCommit = "5ce8e6972c17a5113bc293486fed8177785ccb75"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $TargetDir = Join-Path $RepoRoot $BloodDir
 
-Write-Host "==> 1. Preparing Blood compiler checkout at $TargetDir" -ForegroundColor Cyan
+Write-Host "==> 1. Preparing pinned Blood compiler checkout ($BloodCommit) at $TargetDir" -ForegroundColor Cyan
 if (-not (Test-Path $TargetDir)) {
-    git clone --depth 1 -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false https://github.com/anomalyco/blood.git $TargetDir
+    git init $TargetDir
+    git -C $TargetDir config core.autocrlf false
+    git -C $TargetDir config core.eol lf
+    git -C $TargetDir config core.symlinks false
+    git -C $TargetDir remote add origin https://github.com/anomalyco/blood.git
+    git -C $TargetDir fetch --depth 1 origin $BloodCommit
+    git -C $TargetDir checkout FETCH_HEAD
 }
 
 Write-Host "==> 2. Installing Axiom compiler module (compiler/axiom/)" -ForegroundColor Cyan

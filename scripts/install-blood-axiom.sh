@@ -3,10 +3,14 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TARGET_DIR="${1:-$REPO_ROOT/blood-fork}"
+BLOOD_COMMIT="5ce8e6972c17a5113bc293486fed8177785ccb75"
 
-echo "==> 1. Preparing Blood compiler checkout at $TARGET_DIR"
+echo "==> 1. Preparing pinned Blood compiler checkout ($BLOOD_COMMIT) at $TARGET_DIR"
 if [ ! -d "$TARGET_DIR" ]; then
-  git clone --depth 1 https://github.com/anomalyco/blood.git "$TARGET_DIR"
+  git init "$TARGET_DIR"
+  git -C "$TARGET_DIR" remote add origin https://github.com/anomalyco/blood.git
+  git -C "$TARGET_DIR" fetch --depth 1 origin "$BLOOD_COMMIT"
+  git -C "$TARGET_DIR" checkout FETCH_HEAD
 fi
 
 echo "==> 2. Installing Axiom compiler module (compiler/axiom/)"

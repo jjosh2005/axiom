@@ -31,6 +31,13 @@ from .ast_nodes import (
     UnaryOp,
     Var,
 )
+from .governance import (
+    GovernanceError,
+    load_key_registry,
+    sign_approval_entry,
+    verify_approval_signature,
+)
+from .proof_checker import ProofCertificationResult
 from .vcgen import (
     FunctionVerifyResult,
     VerifyStatus,
@@ -173,6 +180,7 @@ def impl_canonical_hash(fn_impl: FnImpl) -> str:
 @dataclass
 class ApprovalCheckResult:
     approved: bool
+    authenticated: bool = False
     errors: list[str] = field(default_factory=list)
 
 
@@ -180,38 +188,129 @@ def approve_spec_file(
     spec_file: SpecFile,
     lock_path: Path,
     approver: str = "spec-owner",
+    *,
+    key_path: Path | None = None,
+    key_id: str | None = None,
+    config_hash: str = "",
+    prev_spec: SpecFile | None = None,
+    allow_breaking: bool = False,
+    co_sign: bool = False,
 ) -> dict[str, Any]:
-    """Writes or updates a .sis.lock approval registry for all functions in spec_file."""
+    """Writes or co-signs a .sis.lock approval registry for all functions in spec_file.
+
+    When `prev_spec` is provided, automatically enforces behavioural refinement (`S' <= S`)
+    unless `allow_breaking=True` is explicitly set (and cryptographically bound into the
+    Ed25519 signature when `key_path` is provided).
+    """
     all_specs = {fn.name: fn for fn in spec_file.functions}
+
+    # Transactional refinement gate when updating an existing specification
+    if prev_spec is not None and not allow_breaking:
+        for old_fn in prev_spec.functions:
+            if old_fn.name not in all_specs:
+                raise GovernanceError(
+                    f"Breaking change blocked: function {old_fn.name!r} removed from specification "
+                    f"(pass allow_breaking=True to override)."
+                )
+            ref = check_refinement(old_fn, all_specs[old_fn.name])
+            if not ref.is_refinement:
+                details = "; ".join(ref.reasons)
+                raise GovernanceError(
+                    f"Breaking change blocked for {old_fn.name!r} ({ref.status.value}): {details}"
+                )
+
+    seed_hex: str | None = None
+    signer_id = key_id or approver
+    if key_path is not None:
+        if not key_path.exists():
+            raise GovernanceError(f"Signing key file not found: {key_path}")
+        seed_hex = key_path.read_text(encoding="utf-8").strip()
+
+    existing_fns: dict[str, Any] = {}
+    if co_sign and lock_path.exists():
+        existing_data = json.loads(lock_path.read_text(encoding="utf-8"))
+        existing_fns = existing_data.get("functions", {})
+
     now = datetime.now(UTC).isoformat()
     lock_data: dict[str, Any] = {
-        "format_version": "0.2",
+        "format_version": "0.3",
+        "config_hash": config_hash,
         "functions": {},
     }
     for fn in spec_file.functions:
+        m_hash = spec_merkle_hash(fn, all_specs)
+        sigs: list[dict[str, str]] = []
+        if co_sign and fn.name in existing_fns:
+            prev_entry = existing_fns[fn.name]
+            if (
+                prev_entry.get("spec_merkle_hash") == m_hash
+                and prev_entry.get("version") == fn.version
+                and bool(prev_entry.get("breaking_change", False)) == allow_breaking
+            ):
+                sigs = [
+                    s
+                    for s in prev_entry.get("signatures", [])
+                    if isinstance(s, dict) and s.get("key_id") != signer_id
+                ]
+        if seed_hex is not None:
+            sig_hex = sign_approval_entry(
+                seed_hex,
+                fn_name=fn.name,
+                version=fn.version,
+                spec_merkle_hash=m_hash,
+                config_hash=config_hash,
+                key_id=signer_id,
+                breaking_change=allow_breaking,
+            )
+            sigs.append({"key_id": signer_id, "signature_hex": sig_hex})
         lock_data["functions"][fn.name] = {
             "version": fn.version,
-            "spec_merkle_hash": spec_merkle_hash(fn, all_specs),
-            "approver": approver,
+            "spec_merkle_hash": m_hash,
+            "approver": signer_id,
             "approved_at": now,
             "status": "Approved",
+            "breaking_change": allow_breaking,
+            "signatures": sigs,
         }
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path.write_text(json.dumps(lock_data, indent=2) + "\n", encoding="utf-8")
     return lock_data
 
 
-def check_spec_approval(spec_file: SpecFile, lock_path: Path) -> ApprovalCheckResult:
-    """Checks that every function in spec_file has a matching Approved entry in .sis.lock."""
+def check_spec_approval(
+    spec_file: SpecFile,
+    lock_path: Path,
+    *,
+    keys_path: Path | None = None,
+    config_hash: str = "",
+) -> ApprovalCheckResult:
+    """Checks that every function in spec_file has a matching Approved entry in .sis.lock.
+
+    When `keys_path` is provided, cryptographically enforces Ed25519 signatures from at least
+    `min_approvals` distinct authorized keys in `.sis.keys.json`.
+    """
     if not lock_path.exists():
         return ApprovalCheckResult(
             approved=False,
+            authenticated=False,
             errors=[f"Approval lockfile not found: {lock_path}"],
         )
     lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
     locked_fns = lock_data.get("functions", {})
     all_specs = {fn.name: fn for fn in spec_file.functions}
     errors: list[str] = []
+
+    if config_hash and lock_data.get("config_hash", "") != config_hash:
+        errors.append(
+            "Config hash mismatch between active config and approval lockfile (re-approval required)."
+        )
+
+    registry = None
+    if keys_path is not None:
+        try:
+            registry = load_key_registry(keys_path)
+        except GovernanceError as exc:
+            return ApprovalCheckResult(approved=False, authenticated=False, errors=[str(exc)])
 
     for fn in spec_file.functions:
         current_hash = spec_merkle_hash(fn, all_specs)
@@ -226,13 +325,54 @@ def check_spec_approval(spec_file: SpecFile, lock_path: Path) -> ApprovalCheckRe
                 f"Specification {fn.name!r} has status {entry.get('status')!r}, expected 'Approved'."
             )
         if entry.get("spec_merkle_hash") != current_hash:
+            rec = str(entry.get("spec_merkle_hash", ""))
             errors.append(
                 f"Specification {fn.name!r} Merkle hash mismatch: "
-                f"lockfile={entry.get('spec_merkle_hash')[:12]}... vs current={current_hash[:12]}... "
+                f"lockfile={rec[:12]}... vs current={current_hash[:12]}... "
                 f"(new approval required)."
             )
+        if registry is not None:
+            raw_sigs = entry.get("signatures", [])
+            valid_signers: set[str] = set()
+            breaking = bool(entry.get("breaking_change", False))
+            lock_cfg = str(lock_data.get("config_hash", ""))
+            entry_ver = str(entry.get("version", fn.version))
+            if entry_ver != fn.version:
+                errors.append(
+                    f"Specification {fn.name!r} version mismatch: lockfile={entry_ver!r} vs spec={fn.version!r}."
+                )
+            if isinstance(raw_sigs, list):
+                for sig_item in raw_sigs:
+                    if not isinstance(sig_item, dict):
+                        continue
+                    kid = str(sig_item.get("key_id", ""))
+                    sig_hex = str(sig_item.get("signature_hex", ""))
+                    auth_key = registry.authorized_keys.get(kid)
+                    if auth_key is None:
+                        continue
+                    if verify_approval_signature(
+                        auth_key.public_key_hex,
+                        sig_hex,
+                        fn_name=fn.name,
+                        version=fn.version,
+                        spec_merkle_hash=current_hash,
+                        config_hash=lock_cfg,
+                        key_id=kid,
+                        breaking_change=breaking,
+                    ):
+                        valid_signers.add(kid)
+            if len(valid_signers) < registry.min_approvals:
+                errors.append(
+                    f"Specification {fn.name!r} lacks required Ed25519 approvals: "
+                    f"got {len(valid_signers)} valid authorized signature(s), need {registry.min_approvals}."
+                )
 
-    return ApprovalCheckResult(approved=(len(errors) == 0), errors=errors)
+    ok = len(errors) == 0
+    return ApprovalCheckResult(
+        approved=ok,
+        authenticated=(ok and registry is not None),
+        errors=errors,
+    )
 
 
 # --- Specification Consistency Checking ---
@@ -323,8 +463,22 @@ class RefinementResult:
     name: str
     is_refinement: bool
     status: VerifyStatus
+    signature_status: VerifyStatus = VerifyStatus.VERIFIED
+    precondition_status: VerifyStatus = VerifyStatus.VERIFIED
+    postcondition_status: VerifyStatus = VerifyStatus.VERIFIED
+    effects_status: VerifyStatus = VerifyStatus.VERIFIED
+    frame_status: VerifyStatus = VerifyStatus.VERIFIED
     reasons: list[str] = field(default_factory=list)
     counterexamples: dict[str, dict[str, object]] = field(default_factory=dict)
+
+
+def _aggregate_refinement_status(*statuses: VerifyStatus) -> VerifyStatus:
+    """Strict three-valued aggregation: REFUTED > UNKNOWN > VERIFIED."""
+    if any(s == VerifyStatus.REFUTED for s in statuses):
+        return VerifyStatus.REFUTED
+    if any(s == VerifyStatus.UNKNOWN for s in statuses):
+        return VerifyStatus.UNKNOWN
+    return VerifyStatus.VERIFIED
 
 
 def check_refinement(
@@ -349,6 +503,9 @@ def check_refinement(
             name=old_spec.name,
             is_refinement=False,
             status=VerifyStatus.REFUTED,
+            signature_status=VerifyStatus.REFUTED,
+            precondition_status=VerifyStatus.UNKNOWN,
+            postcondition_status=VerifyStatus.UNKNOWN,
             reasons=["Parameter count changed."],
         )
     for op, np in zip(old_spec.params, new_spec.params, strict=True):
@@ -357,6 +514,9 @@ def check_refinement(
                 name=old_spec.name,
                 is_refinement=False,
                 status=VerifyStatus.REFUTED,
+                signature_status=VerifyStatus.REFUTED,
+                precondition_status=VerifyStatus.UNKNOWN,
+                postcondition_status=VerifyStatus.UNKNOWN,
                 reasons=[f"Parameter type changed: {op.type_name} -> {np.type_name}."],
             )
     if old_spec.ret_type != new_spec.ret_type:
@@ -364,13 +524,19 @@ def check_refinement(
             name=old_spec.name,
             is_refinement=False,
             status=VerifyStatus.REFUTED,
+            signature_status=VerifyStatus.REFUTED,
+            precondition_status=VerifyStatus.UNKNOWN,
+            postcondition_status=VerifyStatus.UNKNOWN,
             reasons=[f"Return type changed: {old_spec.ret_type} -> {new_spec.ret_type}."],
         )
+    sig_status = VerifyStatus.VERIFIED
 
     # 2. Effect subtyping: E' <= E
     old_effects = set(old_spec.effects)
     new_effects = set(new_spec.effects)
+    effects_status = VerifyStatus.VERIFIED
     if not new_effects.issubset(old_effects):
+        effects_status = VerifyStatus.REFUTED
         added = sorted(new_effects - old_effects)
         reasons.append(f"Effect set expanded (not allowed in refinement): added {added}")
 
@@ -379,7 +545,9 @@ def check_refinement(
     new_pos = {p.name: i for i, p in enumerate(new_spec.params)}
     old_mod = {old_pos[m] for m in old_spec.modifies if m in old_pos}
     new_mod = {new_pos[m] for m in new_spec.modifies if m in new_pos}
+    frame_status = VerifyStatus.VERIFIED
     if not new_mod.issubset(old_mod):
+        frame_status = VerifyStatus.REFUTED
         reasons.append("Modifies frame expanded (not allowed in refinement).")
 
     # Map both specs' parameters onto shared Z3 variables (alpha-equivalent)
@@ -442,24 +610,23 @@ def check_refinement(
     elif post_check.status == VerifyStatus.UNKNOWN:
         reasons.append(f"Postcondition refinement unknown: {post_check.reason}")
 
-    if not reasons:
-        return RefinementResult(
-            name=old_spec.name,
-            is_refinement=True,
-            status=VerifyStatus.VERIFIED,
-        )
-
-    if (
-        pre_check.status == VerifyStatus.UNKNOWN or post_check.status == VerifyStatus.UNKNOWN
-    ) and not counterexamples and new_effects.issubset(old_effects) and new_mod.issubset(old_mod):
-        final_status = VerifyStatus.UNKNOWN
-    else:
-        final_status = VerifyStatus.REFUTED
+    final_status = _aggregate_refinement_status(
+        sig_status,
+        pre_check.status,
+        post_check.status,
+        effects_status,
+        frame_status,
+    )
 
     return RefinementResult(
         name=old_spec.name,
-        is_refinement=False,
+        is_refinement=(final_status == VerifyStatus.VERIFIED),
         status=final_status,
+        signature_status=sig_status,
+        precondition_status=pre_check.status,
+        postcondition_status=post_check.status,
+        effects_status=effects_status,
+        frame_status=frame_status,
         reasons=reasons,
         counterexamples=counterexamples,
     )
@@ -478,8 +645,19 @@ def write_proof_artifact(
     verify_results: list[FunctionVerifyResult],
     proof_path: Path,
     verification_level: str = "Contracted",
+    *,
+    certification: ProofCertificationResult | None = None,
+    authenticated_approval: bool = False,
+    config_hash: str = "",
+    extra_trusted_assumptions: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Creates and writes a cryptographically bound .proof.json manifest."""
+    """Creates and writes a cryptographically bound .proof.json manifest.
+
+    Explicitly separates:
+      - `ProofChecked`: Every VC has an Alethe certificate independently verified by Carcara.
+      - `SolverVerified`: SMT solver reported `unsat` (provenance bound; no external proof checker).
+      - `NotVerified`: One or more obligations were Refuted or Unknown.
+    """
     all_specs = {fn.name: fn for fn in spec_file.functions}
     all_impls = {fn.name: fn for fn in impl_file.functions}
 
@@ -498,13 +676,53 @@ def write_proof_artifact(
             "obligations_count": len(vr.obligations),
         }
 
+    is_proof_checked = bool(
+        overall_verified and certification is not None and certification.proof_checked
+    )
+    if is_proof_checked:
+        overall_status = "ProofChecked"
+    elif overall_verified:
+        overall_status = "SolverVerified"
+    else:
+        overall_status = "NotVerified"
+
+    assumptions: list[str] = []
+    if not is_proof_checked:
+        assumptions.append("smt_solver_unverified_proof")
+    if not authenticated_approval:
+        assumptions.append("governance:unsigned_approval")
+    if extra_trusted_assumptions:
+        for item in extra_trusted_assumptions:
+            if item not in assumptions:
+                assumptions.append(item)
+
+    cert_summary: dict[str, Any] | None = None
+    if certification is not None:
+        cert_summary = {
+            "proof_checked": certification.proof_checked,
+            "checker_version": certification.checker_version,
+            "obligations": [
+                {
+                    "label": ob.label,
+                    "cvc5_status": ob.cvc5_status,
+                    "alethe_sha256": ob.alethe_sha256,
+                    "carcara_valid": ob.carcara_valid,
+                }
+                for ob in certification.obligations
+            ],
+        }
+
     body: dict[str, Any] = {
-        "format_version": "0.2",
+        "format_version": "0.3",
         "verifier_version": __version__,
         "solver_version": z3_version_string(),
+        "config_hash": config_hash,
         "verification_level": verification_level if overall_verified else "Unverified",
-        "overall_status": "Verified" if overall_verified else "NotVerified",
-        "trusted_assumptions": [],
+        "overall_status": overall_status,
+        "proof_checked": is_proof_checked,
+        "authenticated_approval": authenticated_approval,
+        "trusted_assumptions": assumptions,
+        "proof_certificates": cert_summary,
         "functions": fn_entries,
     }
     manifest = dict(body)
@@ -518,6 +736,8 @@ def write_proof_artifact(
 @dataclass
 class ProofValidationResult:
     valid: bool
+    proof_checked: bool = False
+    authenticated_approval: bool = False
     errors: list[str] = field(default_factory=list)
 
 
@@ -526,12 +746,21 @@ def validate_proof_artifact(
     impl_file: ImplFile,
     lock_path: Path,
     proof_path: Path,
+    *,
+    keys_path: Path | None = None,
+    config_hash: str = "",
+    require_proof_checked: bool = False,
 ) -> ProofValidationResult:
-    """Independently validates that a .proof.json artifact is untampered, approved, and fresh."""
+    """Validates a .proof.json provenance manifest (tamper, approval, signatures, and freshness)."""
     errors: list[str] = []
 
-    # 1. Check SIS approval lockfile first
-    approval = check_spec_approval(spec_file, lock_path)
+    # 1. Check SIS approval lockfile (and Ed25519 signatures when keys_path is provided)
+    approval = check_spec_approval(
+        spec_file,
+        lock_path,
+        keys_path=keys_path,
+        config_hash=config_hash,
+    )
     if not approval.approved:
         errors.extend(approval.errors)
 
@@ -548,15 +777,26 @@ def validate_proof_artifact(
     if recorded_hash != expected_hash:
         errors.append("Proof artifact integrity hash mismatch (artifact tampered or corrupted).")
 
-    # 3. Verifier version & overall status
+    # 3. Config hash, verifier version & honest status check
+    if config_hash and manifest.get("config_hash", "") != config_hash:
+        errors.append("Proof artifact config_hash mismatch (re-verification required).")
+
     if manifest.get("verifier_version") != __version__:
         errors.append(
             f"Proof artifact verifier version mismatch: "
             f"{manifest.get('verifier_version')!r} != {__version__!r}."
         )
-    if manifest.get("overall_status") != "Verified":
+
+    overall_status = manifest.get("overall_status")
+    is_proof_checked = overall_status == "ProofChecked" and bool(manifest.get("proof_checked"))
+    if require_proof_checked:
+        if not is_proof_checked:
+            errors.append(
+                f"Independent proof certificate validation required (overall_status={overall_status!r}, expected 'ProofChecked')."
+            )
+    elif overall_status not in ("ProofChecked", "SolverVerified"):
         errors.append(
-            f"Proof artifact does not have Verified status (got {manifest.get('overall_status')!r})."
+            f"Proof artifact does not have ProofChecked or SolverVerified status (got {overall_status!r})."
         )
 
     # 4. Bind every function to current spec & impl hashes
@@ -587,4 +827,10 @@ def validate_proof_artifact(
                 f"Proof invalidated for {name!r}: implementation has changed since proof was generated."
             )
 
-    return ProofValidationResult(valid=(len(errors) == 0), errors=errors)
+    ok = len(errors) == 0
+    return ProofValidationResult(
+        valid=ok,
+        proof_checked=(ok and is_proof_checked),
+        authenticated_approval=(ok and approval.authenticated),
+        errors=errors,
+    )

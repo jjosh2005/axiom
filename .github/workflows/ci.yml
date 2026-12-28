@@ -9,9 +9,14 @@ on:
 permissions:
   contents: read
 
+env:
+  BLOOD_COMMIT: "5ce8e6972c17a5113bc293486fed8177785ccb75"
+  CARCARA_URL: "https://github.com/ufmg-smite/carcara/releases/download/carcara-1.2.0/carcara-linux"
+  CARCARA_SHA256: "37fa4204911ea77c9a450fd4585cf9c434fc479b4b7cb572fae496102e6c9773"
+
 jobs:
   python-verify-fuzz-security:
-    name: Python Strict Typing, Ruff, Bandit, pip-audit & cvc5 Dual-Solver Oracle
+    name: Python Strict Typing, Ruff, Bandit, pip-audit, Ed25519 & Carcara ProofChecked
     runs-on: ubuntu-latest
     steps:
       - name: Checkout axiom
@@ -22,8 +27,17 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install Z3, cvc5, Hypothesis, mypy, ruff, Bandit, and pip-audit
-        run: python -m pip install --upgrade pip z3-solver cvc5 hypothesis bandit mypy ruff pip-audit
+      - name: Install Z3, cvc5, cryptography, Hypothesis, mypy, ruff, Bandit, and pip-audit
+        run: python -m pip install --upgrade pip z3-solver cvc5 cryptography hypothesis bandit mypy ruff pip-audit
+
+      - name: Install Carcara 1.2.0 independent Alethe proof checker (SHA-256 verified)
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL "$CARCARA_URL" -o "$HOME/.local/bin/carcara"
+          echo "$CARCARA_SHA256  $HOME/.local/bin/carcara" | sha256sum -c -
+          chmod +x "$HOME/.local/bin/carcara"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/carcara" --version
 
       - name: mypy strict type check
         run: mypy --strict --ignore-missing-imports prototype-py/src
@@ -37,27 +51,32 @@ jobs:
       - name: Dependency CVE audit (pip-audit)
         run: pip-audit --desc off
 
-      - name: Run acceptance, Hypothesis fuzz/security, and Z3 vs cvc5 Alethe proof tests
+      - name: Run acceptance, Hypothesis fuzz/security, cvc5/Carcara ProofChecked & Ed25519 tests
         working-directory: prototype-py
         env:
           PYTHONPATH: src
         run: python -m unittest discover -s tests -v
 
-      - name: CLI end-to-end smoke check (approve, verify, check-proof, refine)
+      - name: CLI end-to-end Ed25519 + Carcara ProofChecked smoke check
         working-directory: prototype-py
         env:
           PYTHONPATH: src
         run: |
-          python -m axiom approve ../examples/math.spec.ax --lock /tmp/ci_math.sis.lock --approver ci-bot
-          python -m axiom verify ../examples/math.spec.ax ../examples/math.impl.ax --lock /tmp/ci_math.sis.lock --proof /tmp/ci_math.proof.json
-          python -m axiom check-proof ../examples/math.spec.ax ../examples/math.impl.ax --lock /tmp/ci_math.sis.lock --proof /tmp/ci_math.proof.json
+          python -m axiom keygen --id ci-owner --out-key /tmp/ci_owner.key --keys /tmp/ci.sis.keys.json --min-approvals 1
+          python -m axiom approve ../examples/math.spec.ax --lock /tmp/ci_math.sis.lock --key /tmp/ci_owner.key --key-id ci-owner
+          python -m axiom verify ../examples/math.spec.ax ../examples/math.impl.ax --lock /tmp/ci_math.sis.lock --keys /tmp/ci.sis.keys.json --proof /tmp/ci_math.proof.json --certify
+          python -m axiom check-proof ../examples/math.spec.ax ../examples/math.impl.ax --lock /tmp/ci_math.sis.lock --keys /tmp/ci.sis.keys.json --proof /tmp/ci_math.proof.json --require-proof-checked
+          if python -m axiom approve ../examples/math_v2_weakened.spec.ax --lock /tmp/ci_weak.sis.lock --key /tmp/ci_owner.key --key-id ci-owner --prev-spec ../examples/math.spec.ax; then
+            echo "ERROR: transactional approve should have rejected weakened spec!"
+            exit 1
+          fi
           if python -m axiom refine ../examples/math.spec.ax ../examples/math_v2_weakened.spec.ax; then
             echo "ERROR: refine should have rejected weakened spec!"
             exit 1
           fi
 
   blood-extension-verify:
-    name: Blood Lint, Guarded Z3, Continuous Fuzzer & Live Native Build
+    name: Blood Lint, Guarded Z3, Continuous Fuzzer & Signed Native Build
     runs-on: ubuntu-latest
     steps:
       - name: Checkout axiom
@@ -75,9 +94,12 @@ jobs:
           curl -fsSL https://blood-lang.org/install.sh | sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Clone anomalyco/blood and apply Axiom extension + driver patch
+      - name: Fetch pinned anomalyco/blood and apply Axiom extension + driver patch
         run: |
-          git clone --depth 1 https://github.com/anomalyco/blood.git /tmp/blood-fork
+          git init /tmp/blood-fork
+          git -C /tmp/blood-fork remote add origin https://github.com/anomalyco/blood.git
+          git -C /tmp/blood-fork fetch --depth 1 origin "$BLOOD_COMMIT"
+          git -C /tmp/blood-fork checkout FETCH_HEAD
           mkdir -p /tmp/blood-fork/compiler/axiom
           cp compiler/axiom/*.blood /tmp/blood-fork/compiler/axiom/
           git -C /tmp/blood-fork apply --check "$GITHUB_WORKSPACE/patches/blood-driver.patch"
@@ -91,15 +113,15 @@ jobs:
         working-directory: /tmp/blood-fork
         run: blood --db /tmp/blood-ci-db lint compiler/axiom/
 
-      - name: Run pure-Blood BIR VM & property tests (5 tests)
+      - name: Run pure-Blood BIR VM & property tests
         working-directory: /tmp/blood-fork
         run: blood --db /tmp/blood-ci-db test --engine vm compiler/axiom/axiom_vm_tests.blood
 
-      - name: Run native Blood + Z3 acceptance tests with --guard instrumentation (13 tests)
+      - name: Run native Blood + Z3 acceptance & Ed25519 governance tests with --guard
         working-directory: /tmp/blood-fork
         run: blood --db /tmp/blood-ci-db test --guard compiler/axiom/axiom_tests.blood
 
-      - name: Run native Blood fuzz & security red-team suite with --guard (9 tests)
+      - name: Run native Blood fuzz & security red-team suite with --guard
         working-directory: /tmp/blood-fork
         run: blood --db /tmp/blood-ci-db test --guard compiler/axiom/axiom_fuzz_security_tests.blood
 
@@ -107,18 +129,19 @@ jobs:
         working-directory: /tmp/blood-fork
         run: blood --db /tmp/blood-ci-db test --engine vm --fuzz 10s -k "random token soup" compiler/axiom/axiom_vm_tests.blood
 
-      - name: Build blood-axiom native compiler and run verified net_app end-to-end
+      - name: Build blood-axiom native compiler and run Ed25519-signed net_app end-to-end
         working-directory: /tmp/blood-fork
         run: |
           blood --db /tmp/blood-ci-db build --dev blood.drive.main -o /tmp/blood-fork/blood-axiom
           cp "$GITHUB_WORKSPACE/examples/axiom.json" /tmp/ci_axiom.json
-          /tmp/blood-fork/blood-axiom axiom approve "$GITHUB_WORKSPACE/examples/net_app.spec.ax" --config /tmp/ci_axiom.json --lock /tmp/ci_net.sis.lock --approver ci-bot
-          /tmp/blood-fork/blood-axiom axiom build "$GITHUB_WORKSPACE/examples/net_app.spec.ax" "$GITHUB_WORKSPACE/examples/net_app.impl.ax" --config /tmp/ci_axiom.json --lock /tmp/ci_net.sis.lock --proof /tmp/ci_net.proof.json -o /tmp/ci_net_app
+          /tmp/blood-fork/blood-axiom axiom keygen --id ci-alice --out-key /tmp/ci_alice.key --keys /tmp/ci_team.keys.json --min-approvals 1
+          /tmp/blood-fork/blood-axiom axiom approve "$GITHUB_WORKSPACE/examples/net_app.spec.ax" --config /tmp/ci_axiom.json --lock /tmp/ci_net.sis.lock --key /tmp/ci_alice.key --key-id ci-alice
+          /tmp/blood-fork/blood-axiom axiom build "$GITHUB_WORKSPACE/examples/net_app.spec.ax" "$GITHUB_WORKSPACE/examples/net_app.impl.ax" --config /tmp/ci_axiom.json --lock /tmp/ci_net.sis.lock --keys /tmp/ci_team.keys.json --proof /tmp/ci_net.proof.json -o /tmp/ci_net_app
           /tmp/ci_net_app
-          /tmp/blood-fork/blood-axiom axiom check-proof "$GITHUB_WORKSPACE/examples/net_app.spec.ax" "$GITHUB_WORKSPACE/examples/net_app.impl.ax" --config /tmp/ci_axiom.json --lock /tmp/ci_net.sis.lock --proof /tmp/ci_net.proof.json
+          /tmp/blood-fork/blood-axiom axiom check-proof "$GITHUB_WORKSPACE/examples/net_app.spec.ax" "$GITHUB_WORKSPACE/examples/net_app.impl.ax" --config /tmp/ci_axiom.json --lock /tmp/ci_net.sis.lock --keys /tmp/ci_team.keys.json --proof /tmp/ci_net.proof.json
           # Mutate axiom.json config and assert proof is cryptographically invalidated
           sed 's/"check_overflow": true/"check_overflow": false/' /tmp/ci_axiom.json > /tmp/ci_axiom_tampered.json
-          if /tmp/blood-fork/blood-axiom axiom check-proof "$GITHUB_WORKSPACE/examples/net_app.spec.ax" "$GITHUB_WORKSPACE/examples/net_app.impl.ax" --config /tmp/ci_axiom_tampered.json --lock /tmp/ci_net.sis.lock --proof /tmp/ci_net.proof.json; then
+          if /tmp/blood-fork/blood-axiom axiom check-proof "$GITHUB_WORKSPACE/examples/net_app.spec.ax" "$GITHUB_WORKSPACE/examples/net_app.impl.ax" --config /tmp/ci_axiom_tampered.json --lock /tmp/ci_net.sis.lock --keys /tmp/ci_team.keys.json --proof /tmp/ci_net.proof.json; then
             echo "ERROR: tampered axiom.json should have invalidated proof!"
             exit 1
           fi

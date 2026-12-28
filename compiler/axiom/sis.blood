@@ -180,6 +180,8 @@ pub struct LockEntry {
     pub spec_merkle_hash: str
     pub approver: str
     pub status: str
+    pub breaking_change: bool = false
+    pub signatures: Vec<ApprovalSignature> = []
 }
 
 @derive(std.Json)
@@ -191,31 +193,123 @@ pub struct SisLockFile {
 
 pub struct ApprovalCheckResult {
     pub approved: bool
+    pub authenticated: bool = false
     pub errors: Vec<str> = []
 }
 
-/// Writes an approved `.sis.lock` JSON registry bound to `cfg`'s canonical config hash.
-pub fn approve_spec_file_with_config(
+pub struct ApproveOptions {
+    pub approver: str = "spec-owner"
+    pub key_path: str = ""
+    pub key_id: str = ""
+    pub prev_spec_path: str = ""
+    pub allow_breaking: bool = false
+    pub co_sign: bool = false
+}
+
+/// Writes or co-signs an approved `.sis.lock` JSON registry bound to `cfg`'s canonical config hash.
+/// Enforces transactional refinement when `opts.prev_spec_path != ""` (unless `opts.allow_breaking`),
+/// and signs each function with RFC 8032 Ed25519 when `opts.key_path != ""`.
+pub fn approve_spec_file_governed(
     spec_file: SpecFile,
     lock_path: str,
-    approver: str,
     cfg: AxiomConfig,
-) -> SisLockFile needs { std.sys.Fs } fails { AxiomError } {
+    opts: ApproveOptions,
+) -> SisLockFile needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { AxiomError } {
     check_config_effects(cfg, spec_file)?
     let all_specs = check_spec_file(spec_file)?
+
+    // Transactional refinement gate against previous approved spec
+    if opts.prev_spec_path != "" && !opts.allow_breaking {
+        let prev_raw = try { std.sys.Fs.read_text(opts.prev_spec_path)? } catch {
+            std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Cannot read previous spec '$path'" }
+            std.Malformed {} => fail AxiomError.Io { msg: "Invalid UTF-8 in previous spec '${opts.prev_spec_path}'" }
+        }
+        let prev_spec = parse_spec(prev_raw)?
+        for old_fn in prev_spec.functions {
+            match all_specs.lookup(old_fn.name) {
+                Option.None => fail AxiomError.Governance {
+                    msg: "Breaking change blocked: function '${old_fn.name}' removed from specification (pass --allow-breaking to override)."
+                }
+                Option.Some(new_fn) => {
+                    let ref_res = check_refinement(old_fn, new_fn, false)?
+                    if !ref_res.is_refinement {
+                        let detail = std.text.join(ref_res.reasons, "; ")
+                        fail AxiomError.Governance {
+                            msg: "Breaking change blocked for '${old_fn.name}' (${verify_status_str(ref_res.status)}): $detail"
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let seed_hex: str = ""
+    if opts.key_path != "" {
+        if !(std.sys.Fs.exists(opts.key_path) ?? false) {
+            fail AxiomError.Governance { msg: "Signing key file not found: ${opts.key_path}" }
+        }
+        seed_hex = try { std.sys.Fs.read_text(opts.key_path)? } catch {
+            std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Cannot read signing key '$path'" }
+            std.Malformed {} => fail AxiomError.Io { msg: "Invalid UTF-8 in signing key '${opts.key_path}'" }
+        }
+    }
+
+    let existing_entries: Map<str, LockEntry> = Map.new<str, LockEntry>()
+    if opts.co_sign && (std.sys.Fs.exists(lock_path) ?? false) {
+        let prev_lock_raw = try { std.sys.Fs.read_text(lock_path)? } catch {
+            std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Cannot read lockfile '$path'" }
+            std.Malformed {} => fail AxiomError.Io { msg: "Invalid UTF-8 in lockfile '$lock_path'" }
+        }
+        let prev_lock = try { std.json.decode<SisLockFile>(prev_lock_raw)? } catch {
+            std.json.Bad { .. } => fail AxiomError.Json { msg: "Malformed lockfile JSON: $lock_path" }
+        }
+        for pe in prev_lock.functions {
+            existing_entries.insert(pe.name.clone(), pe.clone())
+        }
+    }
+
+    let signer_id = if opts.key_id != "" { opts.key_id.clone() } else { opts.approver.clone() }
+    let cfg_h = config_hash(cfg)
     let entries: Vec<LockEntry> = []
     for fn_spec in spec_file.functions {
+        let m_hash = spec_merkle_hash(fn_spec, all_specs)
+        let sigs: Vec<ApprovalSignature> = []
+        if opts.co_sign {
+            if existing_entries.lookup(fn_spec.name) is Option.Some(pe) {
+                if pe.spec_merkle_hash == m_hash && pe.version == fn_spec.version && pe.breaking_change == opts.allow_breaking {
+                    for s in pe.signatures {
+                        if s.key_id != signer_id {
+                            sigs.push(s.clone())
+                        }
+                    }
+                }
+            }
+        }
+        if seed_hex != "" {
+            let sig_hex = sign_approval_entry(
+                seed_hex,
+                fn_spec.name,
+                fn_spec.version,
+                m_hash,
+                cfg_h,
+                signer_id,
+                opts.allow_breaking,
+            )?
+            sigs.push(ApprovalSignature { key_id: signer_id.clone(), signature_hex: sig_hex })
+        }
         entries.push(LockEntry {
             name: fn_spec.name.clone(),
             version: fn_spec.version.clone(),
-            spec_merkle_hash: spec_merkle_hash(fn_spec, all_specs),
-            approver: approver.clone(),
+            spec_merkle_hash: m_hash,
+            approver: signer_id.clone(),
             status: "Approved",
+            breaking_change: opts.allow_breaking,
+            signatures: sigs,
         })
     }
     let lock = SisLockFile {
-        format_version: "0.2",
-        config_hash: config_hash(cfg),
+        format_version: "0.3",
+        config_hash: cfg_h,
         functions: entries,
     }
     let json_text = std.json.encode(lock)
@@ -225,23 +319,35 @@ pub fn approve_spec_file_with_config(
     lock
 }
 
-/// Writes an approved `.sis.lock` JSON registry using the default strict config.
+/// Writes an unsigned dev `.sis.lock` JSON registry bound to `cfg`'s canonical config hash.
+priv fn approve_spec_file_with_config(
+    spec_file: SpecFile,
+    lock_path: str,
+    approver: str,
+    cfg: AxiomConfig,
+) -> SisLockFile needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { AxiomError } {
+    approve_spec_file_governed(spec_file, lock_path, cfg, ApproveOptions { approver: approver.clone() })?
+}
+
+/// Writes an unsigned dev `.sis.lock` JSON registry using the default strict config.
 priv fn approve_spec_file(
     spec_file: SpecFile,
     lock_path: str,
     approver: str,
-) -> SisLockFile needs { std.sys.Fs } fails { AxiomError } {
+) -> SisLockFile needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { AxiomError } {
     approve_spec_file_with_config(spec_file, lock_path, approver, default_config())?
 }
 
-/// Checks every function in `spec_file` AND `cfg`'s canonical hash against `.sis.lock`.
-pub fn check_spec_approval_with_config(
+/// Checks every function in `spec_file`, `cfg`'s canonical hash, and Ed25519 signatures (when `keys_path != ""`
+/// or `cfg.require_signed_approvals` is enabled) against `.sis.lock`.
+pub fn check_spec_approval_governed(
     spec_file: SpecFile,
     lock_path: str,
+    keys_path: str,
     cfg: AxiomConfig,
 ) -> ApprovalCheckResult needs { std.sys.Fs } fails { AxiomError } {
     if !(std.sys.Fs.exists(lock_path) ?? false) {
-        return ApprovalCheckResult { approved: false, errors: ["Approval lockfile not found: $lock_path"] }
+        return ApprovalCheckResult { approved: false, authenticated: false, errors: ["Approval lockfile not found: $lock_path"] }
     }
     let raw = try { std.sys.Fs.read_text(lock_path)? } catch {
         std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Failed reading lockfile '$path'" }
@@ -262,6 +368,28 @@ pub fn check_spec_approval_with_config(
         errors.push("Config hash mismatch between axiom.json and lockfile (re-approval required).")
     }
 
+    let need_sigs = keys_path != "" || cfg.require_signed_approvals
+    let reg_opt: Option<KeyRegistry> = Option.None
+    let auth_map: Map<str, str> = Map.new<str, str>()
+    if need_sigs {
+        if keys_path == "" {
+            return ApprovalCheckResult {
+                approved: false,
+                authenticated: false,
+                errors: ["require_signed_approvals is enabled in axiom.json; pass --keys FILE (.sis.keys.json)."],
+            }
+        }
+        let reg = match try load_key_registry(keys_path) {
+            .Ok(r) => r
+            .Err(AxiomError.Governance { msg }) => return ApprovalCheckResult { approved: false, authenticated: false, errors: [msg] }
+            .Err(other) => fail other
+        }
+        for ak in reg.authorized_keys {
+            auth_map.insert(ak.key_id.clone(), ak.public_key_hex.clone())
+        }
+        reg_opt = Option.Some(reg)
+    }
+
     for fn_spec in spec_file.functions {
         let cur_hash = spec_merkle_hash(fn_spec, all_specs)
         match locked.lookup(fn_spec.name) {
@@ -273,10 +401,45 @@ pub fn check_spec_approval_with_config(
                 if entry.spec_merkle_hash != cur_hash {
                     errors.push("Specification '${fn_spec.name}' Merkle hash mismatch (new approval required).")
                 }
+                if reg_opt is Option.Some(reg) {
+                    if entry.version != fn_spec.version {
+                        errors.push("Specification '${fn_spec.name}' version mismatch: lockfile='${entry.version}' vs spec='${fn_spec.version}'.")
+                    }
+                    let valid_signers: Set<str> = Set.new<str>()
+                    for s in entry.signatures {
+                        if auth_map.lookup(s.key_id) is Option.Some(pub_hex) {
+                            if verify_approval_signature(
+                                pub_hex,
+                                s.signature_hex,
+                                fn_spec.name,
+                                fn_spec.version,
+                                cur_hash,
+                                lock.config_hash,
+                                s.key_id,
+                                entry.breaking_change,
+                            ) {
+                                let _ = valid_signers.insert(s.key_id.clone())
+                            }
+                        }
+                    }
+                    if valid_signers.len() < reg.min_approvals {
+                        errors.push("Specification '${fn_spec.name}' lacks required Ed25519 approvals: got ${valid_signers.len()} valid authorized signature(s), need ${reg.min_approvals}.")
+                    }
+                }
             }
         }
     }
-    ApprovalCheckResult { approved: errors.len() == 0, errors }
+    let ok = errors.len() == 0
+    ApprovalCheckResult { approved: ok, authenticated: ok && need_sigs, errors }
+}
+
+/// Checks every function in `spec_file` AND `cfg`'s canonical hash against `.sis.lock`.
+priv fn check_spec_approval_with_config(
+    spec_file: SpecFile,
+    lock_path: str,
+    cfg: AxiomConfig,
+) -> ApprovalCheckResult needs { std.sys.Fs } fails { AxiomError } {
+    check_spec_approval_governed(spec_file, lock_path, "", cfg)?
 }
 
 /// Checks every function in `spec_file` against `.sis.lock` using the default strict config.
@@ -386,8 +549,37 @@ pub struct RefinementResult {
     pub name: str
     pub is_refinement: bool
     pub status: VerifyStatus
+    pub signature_status: VerifyStatus = VerifyStatus.Verified
+    pub precondition_status: VerifyStatus = VerifyStatus.Verified
+    pub postcondition_status: VerifyStatus = VerifyStatus.Verified
+    pub effects_status: VerifyStatus = VerifyStatus.Verified
+    pub frame_status: VerifyStatus = VerifyStatus.Verified
     pub reasons: Vec<str> = []
     pub counterexample: str = ""
+}
+
+priv fn aggregate_refinement_status(
+    sig_s: VerifyStatus,
+    pre_s: VerifyStatus,
+    post_s: VerifyStatus,
+    eff_s: VerifyStatus,
+    frame_s: VerifyStatus,
+) -> VerifyStatus {
+    if sig_s == VerifyStatus.Refuted
+        || pre_s == VerifyStatus.Refuted
+        || post_s == VerifyStatus.Refuted
+        || eff_s == VerifyStatus.Refuted
+        || frame_s == VerifyStatus.Refuted {
+        return VerifyStatus.Refuted
+    }
+    if sig_s == VerifyStatus.Unknown
+        || pre_s == VerifyStatus.Unknown
+        || post_s == VerifyStatus.Unknown
+        || eff_s == VerifyStatus.Unknown
+        || frame_s == VerifyStatus.Unknown {
+        return VerifyStatus.Unknown
+    }
+    VerifyStatus.Verified
 }
 
 priv fn smt_and_all(clauses: Vec<str>) -> str {
@@ -409,13 +601,15 @@ pub fn check_refinement(
 ) -> RefinementResult needs { std.sys.Env, std.sys.Process } fails { AxiomError } {
     let reasons: Vec<str> = []
     let ce: str = ""
-    let has_refuted = false
 
     if old_spec.params.len() != new_spec.params.len() {
         return RefinementResult {
             name: old_spec.name.clone(),
             is_refinement: false,
             status: VerifyStatus.Refuted,
+            signature_status: VerifyStatus.Refuted,
+            precondition_status: VerifyStatus.Unknown,
+            postcondition_status: VerifyStatus.Unknown,
             reasons: ["Parameter count changed."],
         }
     }
@@ -425,6 +619,9 @@ pub fn check_refinement(
                 name: old_spec.name.clone(),
                 is_refinement: false,
                 status: VerifyStatus.Refuted,
+                signature_status: VerifyStatus.Refuted,
+                precondition_status: VerifyStatus.Unknown,
+                postcondition_status: VerifyStatus.Unknown,
                 reasons: ["Parameter type changed at index $i."],
             }
         }
@@ -434,21 +631,27 @@ pub fn check_refinement(
             name: old_spec.name.clone(),
             is_refinement: false,
             status: VerifyStatus.Refuted,
+            signature_status: VerifyStatus.Refuted,
+            precondition_status: VerifyStatus.Unknown,
+            postcondition_status: VerifyStatus.Unknown,
             reasons: ["Return type changed: ${old_spec.ret_type} -> ${new_spec.ret_type}."],
         }
     }
+    let sig_status = VerifyStatus.Verified
 
     // 2. Effect subtyping: E' <= E
+    let effects_status = VerifyStatus.Verified
     let old_effs: Set<str> = Set.new<str>()
     for e in old_spec.effects { let _ = old_effs.insert(e.clone()) }
     for e in new_spec.effects {
         if !old_effs.contains(e) {
-            has_refuted = true
+            effects_status = VerifyStatus.Refuted
             reasons.push("Effect set expanded: added '$e'")
         }
     }
 
     // 3. Frame preservation: M' <= M (positional)
+    let frame_status = VerifyStatus.Verified
     let old_pos: Map<str, u64> = Map.new<str, u64>()
     let new_pos: Map<str, u64> = Map.new<str, u64>()
     for i in 0..old_spec.params.len() {
@@ -462,7 +665,7 @@ pub fn check_refinement(
     for m in new_spec.modifies {
         if new_pos.lookup(m) is Option.Some(idx) {
             if !old_mod.contains(idx) {
-                has_refuted = true
+                frame_status = VerifyStatus.Refuted
                 reasons.push("Modifies frame expanded.")
             }
         }
@@ -495,7 +698,6 @@ pub fn check_refinement(
     pre_assums.push(p_old.clone())
     let pre_check = check_validity_smt(decls, pre_assums, p_new, "precondition_weakening", force_unknown)?
     if pre_check.status == VerifyStatus.Refuted {
-        has_refuted = true
         reasons.push("Precondition strengthened: proposed spec rejects previously valid inputs.")
         ce = pre_check.counterexample.clone()
     } else if pre_check.status == VerifyStatus.Unknown {
@@ -524,27 +726,29 @@ pub fn check_refinement(
     post_assums.push(q_new)
     let post_check = check_validity_smt(post_decls, post_assums, q_old, "postcondition_strengthening", force_unknown)?
     if post_check.status == VerifyStatus.Refuted {
-        has_refuted = true
         reasons.push("Postcondition weakened: proposed spec permits outputs forbidden by approved spec.")
         if ce == "" { ce = post_check.counterexample.clone() }
     } else if post_check.status == VerifyStatus.Unknown {
         reasons.push("Postcondition refinement unknown: ${post_check.reason}")
     }
 
-    if reasons.len() == 0 {
-        return RefinementResult {
-            name: old_spec.name.clone(),
-            is_refinement: true,
-            status: VerifyStatus.Verified,
-        }
-    }
-
-    let final_status = if has_refuted { VerifyStatus.Refuted } else { VerifyStatus.Unknown }
+    let final_status = aggregate_refinement_status(
+        sig_status,
+        pre_check.status,
+        post_check.status,
+        effects_status,
+        frame_status,
+    )
 
     RefinementResult {
         name: old_spec.name.clone(),
-        is_refinement: false,
+        is_refinement: final_status == VerifyStatus.Verified,
         status: final_status,
+        signature_status: sig_status,
+        precondition_status: pre_check.status,
+        postcondition_status: post_check.status,
+        effects_status,
+        frame_status,
         reasons,
         counterexample: ce,
     }
@@ -571,6 +775,8 @@ pub struct ProofManifestBody {
     pub config_hash: str = ""
     pub verification_level: str
     pub overall_status: str
+    pub proof_checked: bool = false
+    pub authenticated_approval: bool = false
     pub trusted_assumptions: Vec<str> = []
     pub functions: Vec<ProofFnEntry>
 }
@@ -583,17 +789,20 @@ pub struct ProofManifest {
 
 pub struct ProofValidationResult {
     pub valid: bool
+    pub authenticated_approval: bool = false
     pub errors: Vec<str> = []
 }
 
-/// Writes a cryptographically bound `.proof.json` manifest including `config_hash` and `trusted_assumptions`.
-pub fn write_proof_artifact_with_config(
+/// Writes a cryptographically bound `.proof.json` manifest including `config_hash` and honest
+/// `trusted_assumptions`. Labels Z3-only runs as `SolverVerified` (never `ProofChecked`).
+pub fn write_proof_artifact_governed(
     spec_file: SpecFile,
     impl_file: ImplFile,
     results: Vec<FunctionVerifyResult>,
     proof_path: str,
     cfg: AxiomConfig,
     extra_assumptions: Vec<str>,
+    authenticated_approval: bool,
 ) -> ProofManifest needs { std.sys.Fs } fails { AxiomError } {
     let all_specs = check_spec_file(spec_file)?
     let all_impls: Map<str, FnImpl> = Map.new<str, FnImpl>()
@@ -617,6 +826,10 @@ pub fn write_proof_artifact_with_config(
     }
 
     let assumptions = config_trusted_assumptions(cfg)
+    assumptions.push("smt_solver_unverified_proof")
+    if !authenticated_approval {
+        assumptions.push("governance:unsigned_approval")
+    }
     for a in extra_assumptions { assumptions.push(a.clone()) }
     let clean_assumptions = sorted_unique(assumptions)
 
@@ -629,12 +842,14 @@ pub fn write_proof_artifact_with_config(
     }
 
     let body = ProofManifestBody {
-        format_version: "0.2",
+        format_version: "0.3",
         verifier_version: AXIOM_VERIFIER_VERSION,
         solver_version: "z3-smt2",
         config_hash: config_hash(cfg),
         verification_level: level,
-        overall_status: if overall_ok { "Verified" } else { "NotVerified" },
+        overall_status: if overall_ok { "SolverVerified" } else { "NotVerified" },
+        proof_checked: false,
+        authenticated_approval,
         trusted_assumptions: clean_assumptions,
         functions: entries,
     }
@@ -647,6 +862,18 @@ pub fn write_proof_artifact_with_config(
     manifest
 }
 
+/// Writes a `.proof.json` manifest without Ed25519 authentication metadata (dev convenience).
+priv fn write_proof_artifact_with_config(
+    spec_file: SpecFile,
+    impl_file: ImplFile,
+    results: Vec<FunctionVerifyResult>,
+    proof_path: str,
+    cfg: AxiomConfig,
+    extra_assumptions: Vec<str>,
+) -> ProofManifest needs { std.sys.Fs } fails { AxiomError } {
+    write_proof_artifact_governed(spec_file, impl_file, results, proof_path, cfg, extra_assumptions, false)?
+}
+
 /// Writes a cryptographically bound `.proof.json` manifest using the default strict config.
 priv fn write_proof_artifact(
     spec_file: SpecFile,
@@ -657,25 +884,29 @@ priv fn write_proof_artifact(
     write_proof_artifact_with_config(spec_file, impl_file, results, proof_path, default_config(), [])?
 }
 
-/// Independently validates that a `.proof.json` artifact is untampered, approved, config-matched, and fresh.
-pub fn validate_proof_artifact_with_config(
+/// Validates that a `.proof.json` manifest is untampered, approved (including Ed25519 signatures
+/// when `keys_path != ""` or `cfg.require_signed_approvals`), config-matched, and fresh.
+pub fn validate_proof_artifact_governed(
     spec_file: SpecFile,
     impl_file: ImplFile,
     lock_path: str,
     proof_path: str,
+    keys_path: str,
     cfg: AxiomConfig,
 ) -> ProofValidationResult needs { std.sys.Fs } fails { AxiomError } {
     let errors: Vec<str> = []
+    let authed = false
 
-    if cfg.require_approval_lock {
-        let approval = check_spec_approval_with_config(spec_file, lock_path, cfg)?
+    if cfg.require_approval_lock || keys_path != "" || cfg.require_signed_approvals {
+        let approval = check_spec_approval_governed(spec_file, lock_path, keys_path, cfg)?
+        authed = approval.authenticated
         if !approval.approved {
             for e in approval.errors { errors.push(e.clone()) }
         }
     }
     if !(std.sys.Fs.exists(proof_path) ?? false) {
         errors.push("Proof artifact not found: $proof_path")
-        return ProofValidationResult { valid: false, errors }
+        return ProofValidationResult { valid: false, authenticated_approval: false, errors }
     }
 
     let raw = try { std.sys.Fs.read_text(proof_path)? } catch {
@@ -701,8 +932,8 @@ pub fn validate_proof_artifact_with_config(
     if manifest.body.verifier_version != AXIOM_VERIFIER_VERSION {
         errors.push("Proof artifact verifier version mismatch.")
     }
-    if manifest.body.overall_status != "Verified" {
-        errors.push("Proof artifact does not have Verified status (got '${manifest.body.overall_status}').")
+    if manifest.body.overall_status != "SolverVerified" && manifest.body.overall_status != "ProofChecked" {
+        errors.push("Proof artifact does not have SolverVerified or ProofChecked status (got '${manifest.body.overall_status}').")
     }
 
     let all_specs = check_spec_file(spec_file)?
@@ -733,10 +964,22 @@ pub fn validate_proof_artifact_with_config(
         }
     }
 
-    ProofValidationResult { valid: errors.len() == 0, errors }
+    let ok = errors.len() == 0
+    ProofValidationResult { valid: ok, authenticated_approval: ok && authed, errors }
 }
 
-/// Independently validates a `.proof.json` artifact using the default strict config.
+/// Validates a `.proof.json` artifact with config only (unsigned dev mode).
+priv fn validate_proof_artifact_with_config(
+    spec_file: SpecFile,
+    impl_file: ImplFile,
+    lock_path: str,
+    proof_path: str,
+    cfg: AxiomConfig,
+) -> ProofValidationResult needs { std.sys.Fs } fails { AxiomError } {
+    validate_proof_artifact_governed(spec_file, impl_file, lock_path, proof_path, "", cfg)?
+}
+
+/// Validates a `.proof.json` artifact using the default strict config (unsigned dev mode).
 priv fn validate_proof_artifact(
     spec_file: SpecFile,
     impl_file: ImplFile,
@@ -755,6 +998,7 @@ priv fn format_axiom_error(err: AxiomError) -> str {
         AxiomError.Io { msg } => "axiom io error: $msg\n"
         AxiomError.Json { msg } => "axiom json error: $msg\n"
         AxiomError.Solver { msg } => "axiom solver error: $msg\n"
+        AxiomError.Governance { msg } => "axiom governance error: $msg\n"
     }
 }
 
@@ -767,10 +1011,36 @@ priv fn flag_value(args: Vec<str>, flag: str) -> Option<str> {
     Option.None
 }
 
-/// Runs `blood axiom <init-config|approve|verify|build|refine|check-proof> ...`, returning `(output, exit_code)`.
-pub fn exec_axiom_cli(args: Vec<str>) -> (str, u8) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for a in args {
+        if a == flag { return true }
+    }
+    false
+}
+
+priv fn parse_u64_positive(s: str) -> u64 fails { AxiomError } {
+    let raw = std.bytes.of_str(s.trim())
+    if raw.len() == 0 {
+        fail AxiomError.Governance { msg: "Expected positive integer, got empty string" }
+    }
+    let val: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b < 48u8 || b > 57u8 {
+            fail AxiomError.Governance { msg: "Invalid integer '$s'" }
+        }
+        val = val * 10u64 + (b - 48u8).to_u64()
+    }
+    if val < 1u64 {
+        fail AxiomError.Governance { msg: "Value must be >= 1, got '$s'" }
+    }
+    val
+}
+
+/// Runs `blood axiom <init-config|keygen|approve|verify|build|refine|check-proof> ...`, returning `(output, exit_code)`.
+pub fn exec_axiom_cli(args: Vec<str>) -> (str, u8) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
     if args.len() == 0 {
-        return ("usage: blood axiom <init-config|approve|verify|build|refine|check-proof> ...\n", 2u8)
+        return ("usage: blood axiom <init-config|keygen|approve|verify|build|refine|check-proof> ...\n", 2u8)
     }
     let sub = args[0].clone()
     let cfg_path = flag_value(args, "--config") ?? ""
@@ -780,14 +1050,37 @@ pub fn exec_axiom_cli(args: Vec<str>) -> (str, u8) needs { std.sys.Env, std.sys.
             let (_, chash) = write_default_config(target)?
             return ("[CONFIG] wrote $target (config_hash=$chash)\n", 0u8)
         }
+        if sub == "keygen" {
+            let kid = flag_value(args, "--id") ?? ""
+            let out_key = flag_value(args, "--out-key") ?? ""
+            if kid == "" || out_key == "" {
+                return ("usage: blood axiom keygen --id KEY_ID --out-key PRIV.key [--keys REGISTRY.json] [--min-approvals N]\n", 2u8)
+            }
+            let reg_path = flag_value(args, "--keys") ?? ""
+            let min_app_str = flag_value(args, "--min-approvals") ?? "1"
+            let min_app = parse_u64_positive(min_app_str)?
+            let pub_hex = generate_ed25519_keypair(kid, out_key, reg_path, "spec-owner", min_app)?
+            let out: str = "[KEYGEN] key_id=$kid public_key=$pub_hex\n[KEYGEN] wrote secret seed -> $out_key (do not commit)\n"
+            if reg_path != "" {
+                out.push("[KEYGEN] registered public key -> $reg_path (min_approvals=$min_app)\n")
+            }
+            return (out, 0u8)
+        }
         let cfg = load_config(cfg_path)?
         let chash = config_hash(cfg)
 
         if sub == "approve" {
-            if args.len() < 2 { return ("usage: blood axiom approve SPEC.ax --lock LOCK [--config FILE] [--approver NAME]\n", 2u8) }
+            if args.len() < 2 {
+                return ("usage: blood axiom approve SPEC.ax --lock LOCK [--config FILE] [--approver NAME] [--key PRIV.key] [--key-id ID] [--prev-spec OLD.ax] [--allow-breaking] [--co-sign]\n", 2u8)
+            }
             let spec_path = args[1].clone()
             let lock_path = flag_value(args, "--lock") ?? "$spec_path.sis.lock"
             let approver = flag_value(args, "--approver") ?? "spec-owner"
+            let key_path = flag_value(args, "--key") ?? ""
+            let key_id = flag_value(args, "--key-id") ?? ""
+            let prev_spec_path = flag_value(args, "--prev-spec") ?? ""
+            let allow_breaking = has_flag(args, "--allow-breaking")
+            let co_sign = has_flag(args, "--co-sign")
             let raw = try { std.sys.Fs.read_text(spec_path)? } catch {
                 std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Cannot read '$path'" }
                 std.Malformed {} => fail AxiomError.Io { msg: "Invalid UTF-8 in '$spec_path'" }
@@ -803,17 +1096,29 @@ pub fn exec_axiom_cli(args: Vec<str>) -> (str, u8) needs { std.sys.Env, std.sys.
                     }
                 }
             }
-            let lock = approve_spec_file_with_config(spec_file, lock_path, approver, cfg)?
+            let opts = ApproveOptions {
+                approver,
+                key_path: key_path.clone(),
+                key_id,
+                prev_spec_path,
+                allow_breaking,
+                co_sign,
+            }
+            let lock = approve_spec_file_governed(spec_file, lock_path, cfg, opts)?
+            let sig_tag = if key_path != "" { "Ed25519-SIGNED" } else { "UNSIGNED-DEV" }
             let out: str = "[CONFIG] hash=$chash\n"
             for e in lock.functions {
-                out.push("[APPROVED] ${e.name} v${e.version} hash=${e.spec_merkle_hash}\n")
+                out.push("[APPROVED:$sig_tag] ${e.name} v${e.version} hash=${e.spec_merkle_hash} sigs=${e.signatures.len()}\n")
             }
             return (out, 0u8)
         }
         if sub == "verify" {
-            if args.len() < 3 { return ("usage: blood axiom verify SPEC.ax IMPL.ax [--config FILE] [--lock LOCK] [--proof PROOF]\n", 2u8) }
+            if args.len() < 3 {
+                return ("usage: blood axiom verify SPEC.ax IMPL.ax [--config FILE] [--lock LOCK] [--keys KEYS.json] [--proof PROOF]\n", 2u8)
+            }
             let spec_path = args[1].clone()
             let impl_path = args[2].clone()
+            let keys_path = flag_value(args, "--keys") ?? ""
             let spec_raw = try { std.sys.Fs.read_text(spec_path)? } catch {
                 std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Cannot read '$path'" }
                 std.Malformed {} => fail AxiomError.Io { msg: "Invalid UTF-8 in '$spec_path'" }
@@ -826,12 +1131,14 @@ pub fn exec_axiom_cli(args: Vec<str>) -> (str, u8) needs { std.sys.Env, std.sys.
             let impl_file = parse_impl(impl_raw)?
             check_config_effects(cfg, spec_file)?
 
-            if cfg.require_approval_lock {
+            let authenticated = false
+            if cfg.require_approval_lock || keys_path != "" || cfg.require_signed_approvals {
                 let lock_path = match flag_value(args, "--lock") {
                     Option.Some(lp) => lp
                     Option.None => return ("[SIS-BLOCKED] require_approval_lock is enabled in axiom.json; pass --lock FILE.\n", 1u8)
                 }
-                let ap = check_spec_approval_with_config(spec_file, lock_path, cfg)?
+                let ap = check_spec_approval_governed(spec_file, lock_path, keys_path, cfg)?
+                authenticated = ap.authenticated
                 if !ap.approved {
                     let msg: str = ""
                     for e in ap.errors { msg.push("[SIS-BLOCKED] $e\n") }
@@ -864,17 +1171,18 @@ pub fn exec_axiom_cli(args: Vec<str>) -> (str, u8) needs { std.sys.Env, std.sys.
                 results.push(vr)
             }
             if flag_value(args, "--proof") is Option.Some(proof_path) {
-                let m = write_proof_artifact_with_config(spec_file, impl_file, results, proof_path, cfg, stdlib_assums)?
-                out.push("Wrote proof artifact: $proof_path (level=${m.body.verification_level}, assumptions=${m.body.trusted_assumptions.len()})\n")
+                let m = write_proof_artifact_governed(spec_file, impl_file, results, proof_path, cfg, stdlib_assums, authenticated)?
+                out.push("Wrote proof artifact: $proof_path (status=${m.body.overall_status}, level=${m.body.verification_level}, assumptions=${m.body.trusted_assumptions.len()})\n")
             }
             return (out, if all_ok { 0u8 } else { 1u8 })
         }
         if sub == "build" {
             if args.len() < 3 {
-                return ("usage: blood axiom build SPEC.ax IMPL.ax -o OUT.exe [--config FILE] [--lock LOCK] [--proof PROOF] [--entry FN] [--emit-blood FILE]\n", 2u8)
+                return ("usage: blood axiom build SPEC.ax IMPL.ax -o OUT.exe [--config FILE] [--lock LOCK] [--keys KEYS.json] [--proof PROOF] [--entry FN] [--emit-blood FILE]\n", 2u8)
             }
             let spec_path = args[1].clone()
             let impl_path = args[2].clone()
+            let keys_path = flag_value(args, "--keys") ?? ""
             let out_path = flag_value(args, "-o") ?? (if std.os.target() is .Windows { "axiom_out.exe" } else { "axiom_out" })
             let entry_fn = flag_value(args, "--entry") ?? "main"
             let emit_blood = flag_value(args, "--emit-blood") ?? ""
@@ -891,13 +1199,15 @@ pub fn exec_axiom_cli(args: Vec<str>) -> (str, u8) needs { std.sys.Env, std.sys.
             let impl_file = parse_impl(impl_raw)?
             check_config_effects(cfg, spec_file)?
 
-            // 1. Fail-closed SIS approval gate (including config_hash match)
-            if cfg.require_approval_lock {
+            // 1. Fail-closed SIS approval gate (including config_hash & Ed25519 signatures)
+            let authenticated = false
+            if cfg.require_approval_lock || keys_path != "" || cfg.require_signed_approvals {
                 let lock_path = match flag_value(args, "--lock") {
                     Option.Some(lp) => lp
                     Option.None => return ("[SIS-BLOCKED] require_approval_lock is enabled in axiom.json; pass --lock FILE.\n[BUILD ABORTED] specification or config is not approved.\n", 1u8)
                 }
-                let ap = check_spec_approval_with_config(spec_file, lock_path, cfg)?
+                let ap = check_spec_approval_governed(spec_file, lock_path, keys_path, cfg)?
+                authenticated = ap.authenticated
                 if !ap.approved {
                     let msg: str = ""
                     for e in ap.errors { msg.push("[SIS-BLOCKED] $e\n") }
@@ -919,7 +1229,8 @@ pub fn exec_axiom_cli(args: Vec<str>) -> (str, u8) needs { std.sys.Env, std.sys.
 
             // 3. Fail-closed VIR type/effect check + Z3 verification
             let vir_fns = lower_to_vir(spec_file, impl_file)?
-            let stdlib_assums = collect_stdlib_assumptions(vir_fns, cfg)?
+            let build_assums = collect_stdlib_assumptions(vir_fns, cfg)?
+            build_assums.push("llvm_backend_unverified")
             let results: Vec<FunctionVerifyResult> = []
             let out: str = "[CONFIG] hash=$chash\n"
             let all_ok = true
@@ -940,11 +1251,11 @@ pub fn exec_axiom_cli(args: Vec<str>) -> (str, u8) needs { std.sys.Env, std.sys.
             }
 
             if flag_value(args, "--proof") is Option.Some(proof_path) {
-                let m = write_proof_artifact_with_config(spec_file, impl_file, results, proof_path, cfg, stdlib_assums)?
-                out.push("Wrote proof artifact: $proof_path (level=${m.body.verification_level}, assumptions=${m.body.trusted_assumptions.len()})\n")
+                let m = write_proof_artifact_governed(spec_file, impl_file, results, proof_path, cfg, build_assums, authenticated)?
+                out.push("Wrote proof artifact: $proof_path (status=${m.body.overall_status}, level=${m.body.verification_level}, assumptions=${m.body.trusted_assumptions.len()})\n")
             }
 
-            // 4. Lower verified IR to Blood and compile via Blood's LLVM backend
+            // 4. Lower verified IR to Blood and compile via Blood's LLVM backend (trusted component)
             let built_msg = build_verified_native(vir_fns, out_path, entry_fn, emit_blood)?
             out.push(built_msg)
             return (out, 0u8)
@@ -985,9 +1296,10 @@ pub fn exec_axiom_cli(args: Vec<str>) -> (str, u8) needs { std.sys.Env, std.sys.
             return (out, if ok { 0u8 } else { 1u8 })
         }
         if sub == "check-proof" {
-            if args.len() < 3 { return ("usage: blood axiom check-proof SPEC.ax IMPL.ax --lock LOCK --proof PROOF [--config FILE]\n", 2u8) }
+            if args.len() < 3 { return ("usage: blood axiom check-proof SPEC.ax IMPL.ax --lock LOCK --proof PROOF [--keys KEYS.json] [--config FILE]\n", 2u8) }
             let lock_path = flag_value(args, "--lock") ?? ""
             let proof_path = flag_value(args, "--proof") ?? ""
+            let keys_path = flag_value(args, "--keys") ?? ""
             let spec_raw = try { std.sys.Fs.read_text(args[1])? } catch {
                 std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Cannot read '$path'" }
                 std.Malformed {} => fail AxiomError.Io { msg: "Invalid UTF-8 in '${args[1]}'" }
@@ -996,15 +1308,16 @@ pub fn exec_axiom_cli(args: Vec<str>) -> (str, u8) needs { std.sys.Env, std.sys.
                 std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Cannot read '$path'" }
                 std.Malformed {} => fail AxiomError.Io { msg: "Invalid UTF-8 in '${args[2]}'" }
             }
-            let val = validate_proof_artifact_with_config(parse_spec(spec_raw)?, parse_impl(impl_raw)?, lock_path, proof_path, cfg)?
+            let val = validate_proof_artifact_governed(parse_spec(spec_raw)?, parse_impl(impl_raw)?, lock_path, proof_path, keys_path, cfg)?
             if val.valid {
-                return ("[VALID] Proof artifact is authentic, approved, config-matched ($chash), and up to date.\n", 0u8)
+                let auth_tag = if val.authenticated_approval { "Ed25519-authenticated" } else { "unsigned-dev" }
+                return ("[VALID] Proof manifest is authentic, approved ($auth_tag), config-matched ($chash), and up to date.\n", 0u8)
             }
             let out: str = ""
             for e in val.errors { out.push("[INVALID] $e\n") }
             return (out, 1u8)
         }
-        ("unknown axiom subcommand '$sub' (expected init-config|approve|verify|build|refine|check-proof)\n", 2u8)
+        ("unknown axiom subcommand '$sub' (expected init-config|keygen|approve|verify|build|refine|check-proof)\n", 2u8)
     } catch {
         err => (format_axiom_error(err), 1u8)
     }
