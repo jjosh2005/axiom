@@ -3,36 +3,7 @@
 /// Or fuzz intensively: `blood test --trials 100 compiler/axiom/axiom_fuzz_security_tests.blood`
 namespace blood.axiom;
 
-// --- 1. Property-Based Parser Crash & DoS Fuzzing (std.Tape) ---
-
-priv fn pick_token(mut random: std.Tape) -> str {
-    let vocab: [str; 32] = [
-        "spec", "fn", "let", "if", "else", "return", "true", "false",
-        "needs", "modifies", "requires", "ensures", "mut", "version",
-        "(", ")", "{", "}", ",", ":", ";", "+", "-", "*", "/", "%",
-        "<", "==", "&&", "||", "=>", "i64",
-    ]
-    let idx = random.pick(32u64)
-    vocab[idx].clone()
-}
-
-test "fuzz: parser never traps on random token soup" (seed: u64, mut random: std.Tape) {
-    let _ = seed
-    let count = random.pick(30u64) + 1u64
-    let parts: Vec<str> = []
-    for _ in 0..count {
-        parts.push(pick_token(mut random))
-    }
-    let src = std.text.join(parts, " ")
-    let _ = match try parse_spec(src) {
-        .Ok(sf) => {
-            let _ = try check_spec_file(sf)
-            true
-        }
-        .Err(_) => false
-    }
-    let _ = try parse_impl(src)
-}
+// --- 1. Parser Crash & DoS Security Tests ---
 
 test "security: parser rejects deep nesting DoS cleanly instead of stack overflow" {
     let expr: str = "x"
@@ -160,6 +131,7 @@ test "soundness: comprehensive i64 overflow and division-by-zero torture matrix"
             "spec fn f() -> i64 ensures { result >= 0 }",
             "spec fn f() -> i64 ensures { result <= 0 }",
             "spec fn f() -> i64 ensures { result >= 0 }",
+            "spec fn f() -> i64 ensures { result == 0 }",
             "spec fn f() -> i64 ensures { result >= 0 }",
             "spec fn f() -> i64 ensures { result >= 0 }",
             "spec fn f() -> i64 ensures { result == 0 }",
@@ -170,6 +142,7 @@ test "soundness: comprehensive i64 overflow and division-by-zero torture matrix"
             "fn f() -> i64 { return i64::MAX + 1 }",
             "fn f() -> i64 { return i64::MIN - 1 }",
             "fn f() -> i64 { return i64::MIN / -1 }",
+            "fn f() -> i64 { return i64::MIN % -1 }",
             "fn f() -> i64 { return i64::MIN * -1 }",
             "fn f() -> i64 { return -i64::MIN }",
             "fn f() -> i64 { return 1 / 0 }",

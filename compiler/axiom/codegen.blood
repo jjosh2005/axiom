@@ -240,6 +240,15 @@ pub fn build_verified_native(
     try { std.sys.Fs.write(out_path, bin_bytes)? } catch {
         std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Failed writing output binary '$path'" }
     }
+    if !(std.os.target() is .Windows) {
+        let chmod_cmd = std.sys.command("chmod")
+        std.sys.arg(mut chmod_cmd, "+x")
+        std.sys.arg(mut chmod_cmd, out_path)
+        let _ = try { std.sys.Process.run(chmod_cmd)? } catch {
+            std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Failed setting executable mode on '$path'" }
+            std.sys.Nonzero { output } => fail AxiomError.Io { msg: "chmod +x failed: ${output.stderr}" }
+        }
+    }
 
     "[BUILT] verified native executable -> $out_path (entry: $entry_fn)\n"
 }

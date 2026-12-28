@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Set, Tuple
 
 from .ast_nodes import (
     BinaryOp,
     BoolLit,
     CallExpr,
     Expr,
-    FnImpl,
     FnSpec,
     IfExpr,
     IfStmt,
@@ -35,23 +33,23 @@ class TypeCheckError(Exception):
 @dataclass(frozen=True)
 class VerifiedFnIR:
     name: str
-    params: Tuple[Param, ...]
+    params: tuple[Param, ...]
     ret_type: str
-    spec_effects: Tuple[str, ...]
-    impl_effects: Tuple[str, ...]
-    modifies: Tuple[str, ...]
-    requires: Tuple[Expr, ...]
-    ensures: Tuple[Expr, ...]
-    impl_requires: Tuple[Expr, ...]
-    impl_ensures: Tuple[Expr, ...]
-    body: Tuple[Stmt, ...]
+    spec_effects: tuple[str, ...]
+    impl_effects: tuple[str, ...]
+    modifies: tuple[str, ...]
+    requires: tuple[Expr, ...]
+    ensures: tuple[Expr, ...]
+    impl_requires: tuple[Expr, ...]
+    impl_ensures: tuple[Expr, ...]
+    body: tuple[Stmt, ...]
 
 
 def _check_expr(
     expr: Expr,
-    env: Dict[str, str],
-    fn_sigs: Dict[str, Tuple[Tuple[str, ...], str, Set[str]]],
-    allowed_effects: Optional[Set[str]],
+    env: dict[str, str],
+    fn_sigs: dict[str, tuple[tuple[str, ...], str, set[str]]],
+    allowed_effects: set[str] | None,
     in_spec: bool,
 ) -> str:
     if isinstance(expr, IntLit):
@@ -114,7 +112,7 @@ def _check_expr(
             raise TypeCheckError(
                 f"Call to {expr.callee!r} expects {len(param_types)} args, got {len(expr.args)}"
             )
-        for idx, (arg, expected_t) in enumerate(zip(expr.args, param_types)):
+        for idx, (arg, expected_t) in enumerate(zip(expr.args, param_types, strict=True)):
             actual_t = _check_expr(arg, env, fn_sigs, allowed_effects, in_spec)
             if actual_t != expected_t:
                 raise TypeCheckError(
@@ -136,11 +134,11 @@ def _check_expr(
 
 
 def _check_stmts(
-    stmts: Tuple[Stmt, ...],
-    env: Dict[str, str],
+    stmts: tuple[Stmt, ...],
+    env: dict[str, str],
     ret_type: str,
-    fn_sigs: Dict[str, Tuple[Tuple[str, ...], str, Set[str]]],
-    allowed_effects: Set[str],
+    fn_sigs: dict[str, tuple[tuple[str, ...], str, set[str]]],
+    allowed_effects: set[str],
 ) -> bool:
     """Type-checks statements and returns True if all paths return."""
     local_env = dict(env)
@@ -178,15 +176,15 @@ def _check_stmts(
     return guaranteed_return
 
 
-def check_spec_file(spec_file: SpecFile) -> Dict[str, FnSpec]:
+def check_spec_file(spec_file: SpecFile) -> dict[str, FnSpec]:
     """Validates all specifications in a .spec.ax file."""
-    specs: Dict[str, FnSpec] = {}
-    fn_sigs: Dict[str, Tuple[Tuple[str, ...], str, Set[str]]] = {}
+    specs: dict[str, FnSpec] = {}
+    fn_sigs: dict[str, tuple[tuple[str, ...], str, set[str]]] = {}
 
     for fn in spec_file.functions:
         if fn.name in specs:
             raise TypeCheckError(f"Duplicate specification for function {fn.name!r}")
-        seen_params: Set[str] = set()
+        seen_params: set[str] = set()
         for p in fn.params:
             if p.name == "result":
                 raise TypeCheckError(f"Parameter cannot be named 'result' in {fn.name!r}")
@@ -223,16 +221,16 @@ def check_spec_file(spec_file: SpecFile) -> Dict[str, FnSpec]:
     return specs
 
 
-def lower_to_vir(spec_file: SpecFile, impl_file: ImplFile) -> List[VerifiedFnIR]:
+def lower_to_vir(spec_file: SpecFile, impl_file: ImplFile) -> list[VerifiedFnIR]:
     """Type-checks, effect-checks, and lowers spec + impl into Typed VIR."""
     specs = check_spec_file(spec_file)
-    fn_sigs: Dict[str, Tuple[Tuple[str, ...], str, Set[str]]] = {
+    fn_sigs: dict[str, tuple[tuple[str, ...], str, set[str]]] = {
         name: (tuple(p.type_name for p in fn.params), fn.ret_type, set(fn.effects))
         for name, fn in specs.items()
     }
 
-    vir_list: List[VerifiedFnIR] = []
-    seen_impls: Set[str] = set()
+    vir_list: list[VerifiedFnIR] = []
+    seen_impls: set[str] = set()
 
     for impl in impl_file.functions:
         if impl.name in seen_impls:
@@ -248,7 +246,7 @@ def lower_to_vir(spec_file: SpecFile, impl_file: ImplFile) -> List[VerifiedFnIR]
         # Signature match check
         if len(impl.params) != len(spec.params):
             raise TypeCheckError(f"Parameter count mismatch for {impl.name!r}")
-        for ip, sp in zip(impl.params, spec.params):
+        for ip, sp in zip(impl.params, spec.params, strict=True):
             if ip.type_name != sp.type_name:
                 raise TypeCheckError(
                     f"Parameter type mismatch for {impl.name!r}: {ip.name}:{ip.type_name} vs {sp.name}:{sp.type_name}"

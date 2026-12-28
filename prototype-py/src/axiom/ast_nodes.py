@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import List, Optional, Tuple
+from dataclasses import dataclass
 
 
 # --- Expressions ---
@@ -43,7 +42,7 @@ class BinaryOp(Expr):
 @dataclass(frozen=True)
 class CallExpr(Expr):
     callee: str
-    args: Tuple[Expr, ...]
+    args: tuple[Expr, ...]
 
 
 @dataclass(frozen=True)
@@ -62,15 +61,15 @@ class Stmt:
 @dataclass(frozen=True)
 class LetStmt(Stmt):
     name: str
-    type_name: Optional[str]
+    type_name: str | None
     value: Expr
 
 
 @dataclass(frozen=True)
 class IfStmt(Stmt):
     cond: Expr
-    then_body: Tuple[Stmt, ...]
-    else_body: Tuple[Stmt, ...]
+    then_body: tuple[Stmt, ...]
+    else_body: tuple[Stmt, ...]
 
 
 @dataclass(frozen=True)
@@ -90,32 +89,32 @@ class Param:
 @dataclass(frozen=True)
 class FnSpec:
     name: str
-    params: Tuple[Param, ...]
+    params: tuple[Param, ...]
     ret_type: str
-    effects: Tuple[str, ...] = ()
-    modifies: Tuple[str, ...] = ()
-    requires: Tuple[Expr, ...] = ()
-    ensures: Tuple[Expr, ...] = ()
+    effects: tuple[str, ...] = ()
+    modifies: tuple[str, ...] = ()
+    requires: tuple[Expr, ...] = ()
+    ensures: tuple[Expr, ...] = ()
     version: str = "1.0"
 
 
 @dataclass(frozen=True)
 class FnImpl:
     name: str
-    params: Tuple[Param, ...]
+    params: tuple[Param, ...]
     ret_type: str
-    effects: Tuple[str, ...] = ()
-    modifies: Tuple[str, ...] = ()
-    requires: Tuple[Expr, ...] = ()
-    ensures: Tuple[Expr, ...] = ()
-    body: Tuple[Stmt, ...] = ()
+    effects: tuple[str, ...] = ()
+    modifies: tuple[str, ...] = ()
+    requires: tuple[Expr, ...] = ()
+    ensures: tuple[Expr, ...] = ()
+    body: tuple[Stmt, ...] = ()
 
 
 @dataclass(frozen=True)
 class SpecFile:
-    functions: Tuple[FnSpec, ...]
+    functions: tuple[FnSpec, ...]
 
 
 @dataclass(frozen=True)
 class ImplFile:
-    functions: Tuple[FnImpl, ...]
+    functions: tuple[FnImpl, ...]

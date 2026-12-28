@@ -5,10 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from enum import Enum
+from datetime import datetime, UTC
+from enum import StrEnum
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any
 
 import z3
 
@@ -44,7 +44,7 @@ from .vcgen import (
 
 # --- Canonical AST & Merkle Hashing ---
 
-def _collect_callees(expr: Expr, out: Set[str]) -> None:
+def _collect_callees(expr: Expr, out: set[str]) -> None:
     if isinstance(expr, CallExpr):
         out.add(expr.callee)
         for a in expr.args:
@@ -60,7 +60,7 @@ def _collect_callees(expr: Expr, out: Set[str]) -> None:
         _collect_callees(expr.else_expr, out)
 
 
-def _canon_expr(expr: Expr, var_map: Dict[str, str]) -> Any:
+def _canon_expr(expr: Expr, var_map: dict[str, str]) -> Any:
     if isinstance(expr, IntLit):
         return ["int", expr.value]
     if isinstance(expr, BoolLit):
@@ -83,7 +83,7 @@ def _canon_expr(expr: Expr, var_map: Dict[str, str]) -> Any:
     raise ValueError(f"Unsupported expr in canonicalizer: {type(expr).__name__}")
 
 
-def _canon_stmts(stmts: tuple[Stmt, ...], var_map: Dict[str, str], local_counter: List[int]) -> Any:
+def _canon_stmts(stmts: tuple[Stmt, ...], var_map: dict[str, str], local_counter: list[int]) -> Any:
     out = []
     local_map = dict(var_map)
     for stmt in stmts:
@@ -109,8 +109,8 @@ def _canon_stmts(stmts: tuple[Stmt, ...], var_map: Dict[str, str], local_counter
 
 def spec_merkle_hash(
     fn_spec: FnSpec,
-    all_specs: Dict[str, FnSpec],
-    _visiting: Optional[Set[str]] = None,
+    all_specs: dict[str, FnSpec],
+    _visiting: set[str] | None = None,
 ) -> str:
     """Computes a canonical AST Merkle SHA-256 hash for a function specification.
 
@@ -124,13 +124,13 @@ def spec_merkle_hash(
     ens_map = dict(var_map)
     ens_map["result"] = "$result"
 
-    callees: Set[str] = set()
+    callees: set[str] = set()
     for e in fn_spec.requires:
         _collect_callees(e, callees)
     for e in fn_spec.ensures:
         _collect_callees(e, callees)
 
-    dep_hashes: Dict[str, str] = {}
+    dep_hashes: dict[str, str] = {}
     for callee in sorted(callees):
         if callee in all_specs and callee not in visiting:
             dep_hashes[callee] = spec_merkle_hash(all_specs[callee], all_specs, visiting)
@@ -173,18 +173,18 @@ def impl_canonical_hash(fn_impl: FnImpl) -> str:
 @dataclass
 class ApprovalCheckResult:
     approved: bool
-    errors: List[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
 
 
 def approve_spec_file(
     spec_file: SpecFile,
     lock_path: Path,
     approver: str = "spec-owner",
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Writes or updates a .sis.lock approval registry for all functions in spec_file."""
     all_specs = {fn.name: fn for fn in spec_file.functions}
-    now = datetime.now(timezone.utc).isoformat()
-    lock_data: Dict[str, Any] = {
+    now = datetime.now(UTC).isoformat()
+    lock_data: dict[str, Any] = {
         "format_version": "0.2",
         "functions": {},
     }
@@ -211,7 +211,7 @@ def check_spec_approval(spec_file: SpecFile, lock_path: Path) -> ApprovalCheckRe
     lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
     locked_fns = lock_data.get("functions", {})
     all_specs = {fn.name: fn for fn in spec_file.functions}
-    errors: List[str] = []
+    errors: list[str] = []
 
     for fn in spec_file.functions:
         current_hash = spec_merkle_hash(fn, all_specs)
@@ -237,7 +237,7 @@ def check_spec_approval(spec_file: SpecFile, lock_path: Path) -> ApprovalCheckRe
 
 # --- Specification Consistency Checking ---
 
-class ConsistencyStatus(str, Enum):
+class ConsistencyStatus(StrEnum):
     CONSISTENT = "Consistent"
     CONTRADICTORY = "Contradictory"
     UNCONFIRMED = "Unconfirmed"
@@ -323,8 +323,8 @@ class RefinementResult:
     name: str
     is_refinement: bool
     status: VerifyStatus
-    reasons: List[str] = field(default_factory=list)
-    counterexamples: Dict[str, Dict[str, object]] = field(default_factory=dict)
+    reasons: list[str] = field(default_factory=list)
+    counterexamples: dict[str, dict[str, object]] = field(default_factory=dict)
 
 
 def check_refinement(
@@ -341,8 +341,8 @@ def check_refinement(
       4. Precondition weakening: P => P'
       5. Conditional postcondition strengthening: (P && Q') => Q
     """
-    reasons: List[str] = []
-    counterexamples: Dict[str, Dict[str, object]] = {}
+    reasons: list[str] = []
+    counterexamples: dict[str, dict[str, object]] = {}
 
     if len(old_spec.params) != len(new_spec.params):
         return RefinementResult(
@@ -351,7 +351,7 @@ def check_refinement(
             status=VerifyStatus.REFUTED,
             reasons=["Parameter count changed."],
         )
-    for op, np in zip(old_spec.params, new_spec.params):
+    for op, np in zip(old_spec.params, new_spec.params, strict=True):
         if op.type_name != np.type_name:
             return RefinementResult(
                 name=old_spec.name,
@@ -384,12 +384,12 @@ def check_refinement(
 
     # Map both specs' parameters onto shared Z3 variables (alpha-equivalent)
     shared_vars = [_make_var(op.name, op.type_name) for op in old_spec.params]
-    old_env = {op.name: v for op, v in zip(old_spec.params, shared_vars)}
-    new_env = {np.name: v for np, v in zip(new_spec.params, shared_vars)}
+    old_env = {op.name: v for op, v in zip(old_spec.params, shared_vars, strict=True)}
+    new_env = {np.name: v for np, v in zip(new_spec.params, shared_vars, strict=True)}
     sym_vars = dict(old_env)
 
     bounds = [
-        i64_bounds(v) for op, v in zip(old_spec.params, shared_vars) if op.type_name == "i64"
+        i64_bounds(v) for op, v in zip(old_spec.params, shared_vars, strict=True) if op.type_name == "i64"
     ]
 
     p_old = z3.And(*[expr_to_z3(r, old_env) for r in old_spec.requires]) if old_spec.requires else z3.BoolVal(True)
@@ -397,7 +397,7 @@ def check_refinement(
 
     # 4. Precondition weakening: bounds && P_old => P_new
     pre_check = check_validity(
-        bounds + [p_old],
+        [*bounds, p_old],
         p_new,
         sym_vars,
         "precondition_weakening",
@@ -428,7 +428,7 @@ def check_refinement(
     q_new = z3.And(*[expr_to_z3(e, new_ens_env) for e in new_spec.ensures]) if new_spec.ensures else z3.BoolVal(True)
 
     post_check = check_validity(
-        post_bounds + [p_old, q_new],
+        [*post_bounds, p_old, q_new],
         q_old,
         post_sym_vars,
         "postcondition_strengthening",
@@ -467,7 +467,7 @@ def check_refinement(
 
 # --- Proof Artifact Manifest (.proof.json) & Independent Validator ---
 
-def _compute_manifest_hash(manifest_body: Dict[str, Any]) -> str:
+def _compute_manifest_hash(manifest_body: dict[str, Any]) -> str:
     payload = json.dumps(manifest_body, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
 
@@ -475,15 +475,15 @@ def _compute_manifest_hash(manifest_body: Dict[str, Any]) -> str:
 def write_proof_artifact(
     spec_file: SpecFile,
     impl_file: ImplFile,
-    verify_results: List[FunctionVerifyResult],
+    verify_results: list[FunctionVerifyResult],
     proof_path: Path,
     verification_level: str = "Contracted",
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Creates and writes a cryptographically bound .proof.json manifest."""
     all_specs = {fn.name: fn for fn in spec_file.functions}
     all_impls = {fn.name: fn for fn in impl_file.functions}
 
-    fn_entries: Dict[str, Any] = {}
+    fn_entries: dict[str, Any] = {}
     overall_verified = True
 
     for vr in verify_results:
@@ -498,7 +498,7 @@ def write_proof_artifact(
             "obligations_count": len(vr.obligations),
         }
 
-    body = {
+    body: dict[str, Any] = {
         "format_version": "0.2",
         "verifier_version": __version__,
         "solver_version": z3_version_string(),
@@ -518,7 +518,7 @@ def write_proof_artifact(
 @dataclass
 class ProofValidationResult:
     valid: bool
-    errors: List[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
 
 
 def validate_proof_artifact(
@@ -528,7 +528,7 @@ def validate_proof_artifact(
     proof_path: Path,
 ) -> ProofValidationResult:
     """Independently validates that a .proof.json artifact is untampered, approved, and fresh."""
-    errors: List[str] = []
+    errors: list[str] = []
 
     # 1. Check SIS approval lockfile first
     approval = check_spec_approval(spec_file, lock_path)

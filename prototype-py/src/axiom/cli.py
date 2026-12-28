@@ -140,7 +140,7 @@ def main(argv: list[str] | None = None) -> int:
     p_chk.set_defaults(func=cmd_check_proof)
 
     args = parser.parse_args(argv)
-    return args.func(args)
+    return int(args.func(args))
 
 
 if __name__ == "__main__":

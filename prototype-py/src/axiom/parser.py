@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
 
 from .ast_nodes import (
     BinaryOp,
@@ -90,8 +89,8 @@ SINGLE_CHAR_TOKENS = {
 }
 
 
-def tokenize(source: str) -> List[Token]:
-    tokens: List[Token] = []
+def tokenize(source: str) -> list[Token]:
+    tokens: list[Token] = []
     i = 0
     n = len(source)
     line = 1
@@ -193,7 +192,7 @@ MAX_PARSE_DEPTH = 64
 
 
 class Parser:
-    def __init__(self, tokens: List[Token]) -> None:
+    def __init__(self, tokens: list[Token]) -> None:
         self.tokens = tokens
         self.pos = 0
         self.depth = 0
@@ -207,7 +206,7 @@ class Parser:
         self.pos += 1
         return tok
 
-    def match(self, *kinds: str) -> Optional[Token]:
+    def match(self, *kinds: str) -> Token | None:
         if self.peek().kind in kinds:
             return self.advance()
         return None
@@ -223,20 +222,20 @@ class Parser:
     # --- Top-level files ---
 
     def parse_spec_file(self) -> SpecFile:
-        fns: List[FnSpec] = []
+        fns: list[FnSpec] = []
         while self.peek().kind != "EOF":
             fns.append(self.parse_fn_spec())
         return SpecFile(tuple(fns))
 
     def parse_impl_file(self) -> ImplFile:
-        fns: List[FnImpl] = []
+        fns: list[FnImpl] = []
         while self.peek().kind != "EOF":
             fns.append(self.parse_fn_impl())
         return ImplFile(tuple(fns))
 
-    def _parse_params(self) -> Tuple[Param, ...]:
+    def _parse_params(self) -> tuple[Param, ...]:
         self.expect("LPAREN")
-        params: List[Param] = []
+        params: list[Param] = []
         if self.peek().kind != "RPAREN":
             while True:
                 is_mut = bool(self.match("MUT"))
@@ -249,18 +248,18 @@ class Parser:
         self.expect("RPAREN")
         return tuple(params)
 
-    def _parse_ident_block(self) -> Tuple[str, ...]:
+    def _parse_ident_block(self) -> tuple[str, ...]:
         self.expect("LBRACE")
-        items: List[str] = []
+        items: list[str] = []
         while self.peek().kind != "RBRACE":
             items.append(self.expect("IDENT").value)
             self.match("COMMA")
         self.expect("RBRACE")
         return tuple(items)
 
-    def _parse_clause_exprs(self) -> Tuple[Expr, ...]:
+    def _parse_clause_exprs(self) -> tuple[Expr, ...]:
         self.expect("LBRACE")
-        exprs: List[Expr] = []
+        exprs: list[Expr] = []
         while self.peek().kind != "RBRACE":
             exprs.append(self.parse_expr())
             self.match("SEMI")
@@ -270,11 +269,11 @@ class Parser:
 
     def _parse_clauses(
         self,
-    ) -> Tuple[Tuple[str, ...], Tuple[str, ...], Tuple[Expr, ...], Tuple[Expr, ...], str]:
-        effects: List[str] = []
-        modifies: List[str] = []
-        requires: List[Expr] = []
-        ensures: List[Expr] = []
+    ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[Expr, ...], tuple[Expr, ...], str]:
+        effects: list[str] = []
+        modifies: list[str] = []
+        requires: list[Expr] = []
+        ensures: list[Expr] = []
         version = "1.0"
 
         while self.peek().kind in ("NEEDS", "MODIFIES", "REQUIRES", "ENSURES", "VERSION"):
@@ -339,13 +338,13 @@ class Parser:
             body=body,
         )
 
-    def parse_block(self) -> Tuple[Stmt, ...]:
+    def parse_block(self) -> tuple[Stmt, ...]:
         if self.depth >= MAX_PARSE_DEPTH:
             raise ParseError(f"Maximum block nesting depth ({MAX_PARSE_DEPTH}) exceeded")
         self.depth += 1
         try:
             self.expect("LBRACE")
-            stmts: List[Stmt] = []
+            stmts: list[Stmt] = []
             while self.peek().kind != "RBRACE":
                 stmts.append(self.parse_stmt())
             self.expect("RBRACE")
@@ -358,7 +357,7 @@ class Parser:
         if tok.kind == "LET":
             self.advance()
             name = self.expect("IDENT").value
-            type_name: Optional[str] = None
+            type_name: str | None = None
             if self.match("COLON"):
                 type_name = self.expect("IDENT").value
             self.expect("ASSIGN")
@@ -370,7 +369,7 @@ class Parser:
             self.advance()
             cond = self.parse_expr()
             then_body = self.parse_block()
-            else_body: Tuple[Stmt, ...] = ()
+            else_body: tuple[Stmt, ...] = ()
             if self.match("ELSE"):
                 if self.peek().kind == "IF":
                     else_body = (self.parse_stmt(),)
@@ -519,7 +518,7 @@ class Parser:
                 )
             # Function call
             if self.match("LPAREN"):
-                args: List[Expr] = []
+                args: list[Expr] = []
                 if self.peek().kind != "RPAREN":
                     while True:
                         args.append(self.parse_expr())

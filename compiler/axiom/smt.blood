@@ -221,6 +221,12 @@ pub fn expr_to_smt_ctx(
                         decls_before: call_ctx.call_decls.clone(),
                         assums_before: call_ctx.call_assums.clone(),
                     })
+                    safety.push(SafetyVc {
+                        label: "mod_overflow",
+                        goal: "(not (and (= $l ${smt_i64_min()}) (= $r (- 1))))",
+                        decls_before: call_ctx.call_decls.clone(),
+                        assums_before: call_ctx.call_assums.clone(),
+                    })
                 }
                 return smt_trunc_mod(l, r)
             }
@@ -309,7 +315,7 @@ pub fn expr_to_smt_ctx(
                 let fresh = "__call_${callee}_${call_ctx.counter}"
                 call_ctx.call_decls.push((fresh.clone(), smt_sort(callee_spec.ret_type)))
                 if callee_spec.ret_type == "i64" {
-                    call_ctx.call_assums.push(smt_i64_bounds(fresh.clone()))
+                    call_ctx.call_assums.push(smt_i64_bounds(fresh))
                 }
                 callee_env.insert("result", fresh.clone())
                 for ens in callee_spec.postconds {
@@ -638,7 +644,7 @@ pub fn sha256_hex(text: str) -> str {
 }
 
 /// Generates and verifies all VCs for `fn_ir` with explicit overflow/timeout configuration and stdlib contracts.
-pub fn verify_function_configured(
+priv fn verify_function_configured(
     fn_ir: VerifiedFnIR,
     all_specs: Map<str, FnSpec>,
     check_overflow: bool,
@@ -679,7 +685,7 @@ pub fn verify_function_configured(
         let assums = base_assumptions.clone()
         for p in spec_pres { assums.push(p.clone()) }
         obligations.push(check_validity_smt_timeout(
-            decls.clone(),
+            decls,
             assums,
             impl_pre,
             "impl_precondition_not_stronger_$i",
@@ -690,7 +696,7 @@ pub fn verify_function_configured(
 
     // 2. Symbolically execute body paths with call-contract composition
     let root_ctx = CallCtx { all_specs: merged_specs }
-    let paths = exec_stmts_from(fn_ir.body, 0, param_env.clone(), [], [], check_overflow, mut root_ctx)
+    let paths = exec_stmts_from(fn_ir.body, 0, param_env, [], [], check_overflow, mut root_ctx)
     for p_idx in 0..paths.len() {
         let path = paths[p_idx].clone()
         let path_decls = decls.clone()
@@ -726,8 +732,8 @@ pub fn verify_function_configured(
         for e_idx in 0..fn_ir.postconds.len() {
             let ens_smt = expr_to_smt(fn_ir.postconds[e_idx].clone(), ens_env, false, mut dummy_safety)
             obligations.push(check_validity_smt_timeout(
-                path_decls.clone(),
-                path_assums.clone(),
+                path_decls,
+                path_assums,
                 ens_smt,
                 "path${p_idx}_postcondition_$e_idx",
                 timeout_ms,
@@ -750,9 +756,9 @@ pub fn verify_function_configured(
 
     let vc_concat: str = ""
     for ob in obligations {
-        vc_concat.push(ob.label.clone())
+        vc_concat.push(ob.label)
         vc_concat.push("\n")
-        vc_concat.push(ob.smt2.clone())
+        vc_concat.push(ob.smt2)
         vc_concat.push("\n---\n")
     }
 
@@ -765,7 +771,7 @@ pub fn verify_function_configured(
 }
 
 /// Generates and verifies all VCs for a lowered `VerifiedFnIR`, composing contracts for callees in `all_specs`.
-pub fn verify_function_with_specs(
+priv fn verify_function_with_specs(
     fn_ir: VerifiedFnIR,
     all_specs: Map<str, FnSpec>,
     force_unknown: bool,
@@ -774,7 +780,7 @@ pub fn verify_function_with_specs(
 }
 
 /// Generates and verifies all VCs for a single standalone `VerifiedFnIR`.
-pub fn verify_function(
+priv fn verify_function(
     fn_ir: VerifiedFnIR,
     force_unknown: bool,
 ) -> FunctionVerifyResult needs { std.sys.Env, std.sys.Process } fails { AxiomError } {

@@ -9,7 +9,7 @@ priv fn collect_callees(expr: AxiomExpr, mut out: Set<str>) {
     match expr {
         AxiomExpr.Call { callee, args } => {
             let _ = out.insert(callee.clone())
-            for a in args { collect_callees(a.clone(), mut out) }
+            for a in args { collect_callees(a, mut out) }
         }
         AxiomExpr.Unary { operand, .. } => collect_callees(operand, mut out)
         AxiomExpr.Binary { left, right, .. } => {
@@ -226,7 +226,7 @@ pub fn approve_spec_file_with_config(
 }
 
 /// Writes an approved `.sis.lock` JSON registry using the default strict config.
-pub fn approve_spec_file(
+priv fn approve_spec_file(
     spec_file: SpecFile,
     lock_path: str,
     approver: str,
@@ -280,7 +280,7 @@ pub fn check_spec_approval_with_config(
 }
 
 /// Checks every function in `spec_file` against `.sis.lock` using the default strict config.
-pub fn check_spec_approval(
+priv fn check_spec_approval(
     spec_file: SpecFile,
     lock_path: str,
 ) -> ApprovalCheckResult needs { std.sys.Fs } fails { AxiomError } {
@@ -324,7 +324,7 @@ pub fn check_spec_consistency_timeout(
         pre_constraints.push(expr_to_smt(r, param_env, false, mut dummy))
     }
 
-    let pre_sat = check_sat_smt_timeout(decls.clone(), pre_constraints.clone(), timeout_ms, force_unknown)?
+    let pre_sat = check_sat_smt_timeout(decls, pre_constraints, timeout_ms, force_unknown)?
     if pre_sat == "unsat" {
         return ConsistencyResult {
             name: fn_spec.name.clone(),
@@ -373,7 +373,7 @@ pub fn check_spec_consistency_timeout(
 }
 
 /// Checks precondition satisfiability and postcondition non-contradiction (5000ms default timeout).
-pub fn check_spec_consistency(
+priv fn check_spec_consistency(
     fn_spec: FnSpec,
     force_unknown: bool,
 ) -> ConsistencyResult needs { std.sys.Env, std.sys.Process } fails { AxiomError } {
@@ -493,7 +493,7 @@ pub fn check_refinement(
     // 4. Precondition weakening: bounds && P_old => P_new
     let pre_assums = bounds.clone()
     pre_assums.push(p_old.clone())
-    let pre_check = check_validity_smt(decls.clone(), pre_assums, p_new, "precondition_weakening", force_unknown)?
+    let pre_check = check_validity_smt(decls, pre_assums, p_new, "precondition_weakening", force_unknown)?
     if pre_check.status == VerifyStatus.Refuted {
         has_refuted = true
         reasons.push("Precondition strengthened: proposed spec rejects previously valid inputs.")
@@ -648,7 +648,7 @@ pub fn write_proof_artifact_with_config(
 }
 
 /// Writes a cryptographically bound `.proof.json` manifest using the default strict config.
-pub fn write_proof_artifact(
+priv fn write_proof_artifact(
     spec_file: SpecFile,
     impl_file: ImplFile,
     results: Vec<FunctionVerifyResult>,
@@ -737,7 +737,7 @@ pub fn validate_proof_artifact_with_config(
 }
 
 /// Independently validates a `.proof.json` artifact using the default strict config.
-pub fn validate_proof_artifact(
+priv fn validate_proof_artifact(
     spec_file: SpecFile,
     impl_file: ImplFile,
     lock_path: str,

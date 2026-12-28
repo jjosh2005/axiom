@@ -32,9 +32,10 @@ fn compute(x: i64) -> i64
     return x + 1
 }
 """)?
-    let rejected = try { let _ = lower_to_vir(spec, bad_impl)?; false } catch {
-        AxiomError.TypeCheck { .. } => true
-        _ => false
+    let rejected = match try lower_to_vir(spec, bad_impl) {
+        .Ok(_) => false
+        .Err(AxiomError.TypeCheck { .. }) => true
+        .Err(_) => false
     }
     assert rejected
 }
@@ -164,4 +165,41 @@ fn dbl(x: i64) -> i64 {
     let tampered_raw = encoded.replace("Contracted", "End-to-End")
     let tampered = std.json.decode<ProofManifest>(tampered_raw)?
     assert sha256_hex(std.json.encode(tampered.body)) != tampered.proof_hash
+}
+
+priv fn pick_token(mut random: std.Tape) -> str {
+    let vocab: [str; 32] = [
+        "spec", "fn", "let", "if", "else", "return", "true", "false",
+        "needs", "modifies", "requires", "ensures", "mut", "version",
+        "(", ")", "{", "}", ",", ":", ";", "+", "-", "*", "/", "%",
+        "<", "==", "&&", "||", "=>", "i64",
+    ]
+    let idx = random.pick(32u64)
+    vocab[idx].clone()
+}
+
+test "fuzz: parser never traps on random token soup" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let count = random.pick(30u64) + 1u64
+    let parts: Vec<str> = []
+    for _ in 0..count {
+        parts.push(pick_token(mut random))
+    }
+    let src = std.text.join(parts, " ")
+    let spec_clean = match try parse_spec(src) {
+        .Ok(sf) => match try check_spec_file(sf) {
+            .Ok(_) => true
+            .Err(AxiomError.TypeCheck { .. }) => true
+            .Err(_) => false
+        }
+        .Err(AxiomError.Parse { .. }) => true
+        .Err(_) => false
+    }
+    let impl_clean = match try parse_impl(src) {
+        .Ok(_) => true
+        .Err(AxiomError.Parse { .. }) => true
+        .Err(_) => false
+    }
+    assert spec_clean
+    assert impl_clean
 }

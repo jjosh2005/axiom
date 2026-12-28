@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   python-verify-fuzz-security:
-    name: Python Prototype, Hypothesis Fuzzer & Bandit
+    name: Python Strict Typing, Ruff, Bandit, pip-audit & cvc5 Dual-Solver Oracle
     runs-on: ubuntu-latest
     steps:
       - name: Checkout axiom
@@ -22,13 +22,22 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install Z3, Hypothesis, and Bandit
-        run: python -m pip install --upgrade pip z3-solver hypothesis bandit
+      - name: Install Z3, cvc5, Hypothesis, mypy, ruff, Bandit, and pip-audit
+        run: python -m pip install --upgrade pip z3-solver cvc5 hypothesis bandit mypy ruff pip-audit
+
+      - name: mypy strict type check
+        run: mypy --strict --ignore-missing-imports prototype-py/src
+
+      - name: Ruff strict lint & security rules
+        run: ruff check --select E,F,W,B,S,C4,SIM,RET,UP,ARG,RUF --ignore E501 prototype-py/src
 
       - name: Bandit static security scan (all severities)
         run: bandit -r prototype-py/src -l
 
-      - name: Run acceptance + Hypothesis fuzzing & security red-team tests
+      - name: Dependency CVE audit (pip-audit)
+        run: pip-audit --desc off
+
+      - name: Run acceptance, Hypothesis fuzz/security, and Z3 vs cvc5 Alethe proof tests
         working-directory: prototype-py
         env:
           PYTHONPATH: src
@@ -48,7 +57,7 @@ jobs:
           fi
 
   blood-extension-verify:
-    name: Blood Compiler Extension, Native Z3 & Fuzz Tests
+    name: Blood Lint, Guarded Z3, Continuous Fuzzer & Live Native Build
     runs-on: ubuntu-latest
     steps:
       - name: Checkout axiom
@@ -78,28 +87,59 @@ jobs:
         working-directory: /tmp/blood-fork
         run: blood --db /tmp/blood-ci-db check compiler/axiom/ compiler/drive/cli_parse.blood compiler/drive/cli.blood compiler/drive/query_v2.blood
 
-      - name: Run pure-Blood BIR VM tests (4 tests)
+      - name: Blood static linter (zero warnings enforced)
+        working-directory: /tmp/blood-fork
+        run: blood --db /tmp/blood-ci-db lint compiler/axiom/
+
+      - name: Run pure-Blood BIR VM & property tests (5 tests)
         working-directory: /tmp/blood-fork
         run: blood --db /tmp/blood-ci-db test --engine vm compiler/axiom/axiom_vm_tests.blood
 
-      - name: Run native Blood + Z3 acceptance tests (13 tests)
+      - name: Run native Blood + Z3 acceptance tests with --guard instrumentation (13 tests)
         working-directory: /tmp/blood-fork
-        run: blood --db /tmp/blood-ci-db test compiler/axiom/axiom_tests.blood
+        run: blood --db /tmp/blood-ci-db test --guard compiler/axiom/axiom_tests.blood
 
-      - name: Run native Blood fuzz & security red-team suite (10 tests)
+      - name: Run native Blood fuzz & security red-team suite with --guard (9 tests)
         working-directory: /tmp/blood-fork
-        run: blood --db /tmp/blood-ci-db test compiler/axiom/axiom_fuzz_security_tests.blood
+        run: blood --db /tmp/blood-ci-db test --guard compiler/axiom/axiom_fuzz_security_tests.blood
+
+      - name: Run Blood continuous parser fuzzer (10s)
+        working-directory: /tmp/blood-fork
+        run: blood --db /tmp/blood-ci-db test --engine vm --fuzz 10s -k "random token soup" compiler/axiom/axiom_vm_tests.blood
+
+      - name: Build blood-axiom native compiler and run verified net_app end-to-end
+        working-directory: /tmp/blood-fork
+        run: |
+          blood --db /tmp/blood-ci-db build --dev blood.drive.main -o /tmp/blood-fork/blood-axiom
+          cp "$GITHUB_WORKSPACE/examples/axiom.json" /tmp/ci_axiom.json
+          /tmp/blood-fork/blood-axiom axiom approve "$GITHUB_WORKSPACE/examples/net_app.spec.ax" --config /tmp/ci_axiom.json --lock /tmp/ci_net.sis.lock --approver ci-bot
+          /tmp/blood-fork/blood-axiom axiom build "$GITHUB_WORKSPACE/examples/net_app.spec.ax" "$GITHUB_WORKSPACE/examples/net_app.impl.ax" --config /tmp/ci_axiom.json --lock /tmp/ci_net.sis.lock --proof /tmp/ci_net.proof.json -o /tmp/ci_net_app
+          /tmp/ci_net_app
+          /tmp/blood-fork/blood-axiom axiom check-proof "$GITHUB_WORKSPACE/examples/net_app.spec.ax" "$GITHUB_WORKSPACE/examples/net_app.impl.ax" --config /tmp/ci_axiom.json --lock /tmp/ci_net.sis.lock --proof /tmp/ci_net.proof.json
+          # Mutate axiom.json config and assert proof is cryptographically invalidated
+          sed 's/"check_overflow": true/"check_overflow": false/' /tmp/ci_axiom.json > /tmp/ci_axiom_tampered.json
+          if /tmp/blood-fork/blood-axiom axiom check-proof "$GITHUB_WORKSPACE/examples/net_app.spec.ax" "$GITHUB_WORKSPACE/examples/net_app.impl.ax" --config /tmp/ci_axiom_tampered.json --lock /tmp/ci_net.sis.lock --proof /tmp/ci_net.proof.json; then
+            echo "ERROR: tampered axiom.json should have invalidated proof!"
+            exit 1
+          fi
 
   script-syntax:
-    name: Installer Script Syntax Checks
+    name: ShellCheck, PowerShell AST & Workflow Lint
     runs-on: ubuntu-latest
     steps:
       - name: Checkout axiom
         uses: actions/checkout@v4
 
-      - name: Check bash installer syntax
-        run: bash -n scripts/install-blood-axiom.sh
+      - name: Check bash installer syntax & ShellCheck
+        run: |
+          bash -n scripts/install-blood-axiom.sh
+          shellcheck -S warning scripts/install-blood-axiom.sh
 
       - name: Check PowerShell installer syntax
         run: |
           pwsh -Command '$errs = $null; [System.Management.Automation.Language.Parser]::ParseFile("scripts/install-blood-axiom.ps1", [ref]$null, [ref]$errs) | Out-Null; if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_ }; exit 1 }; Write-Host "PS1 syntax OK"'
+
+      - name: Lint GitHub Actions workflow with actionlint
+        run: |
+          bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
+          ./actionlint -color
