@@ -1,5 +1,7 @@
 # Axiom
 
+[![Axiom CI](https://github.com/jjosh2005/axiom/actions/workflows/ci.yml/badge.svg)](https://github.com/jjosh2005/axiom/actions/workflows/ci.yml)
+
 **A formally verified systems programming language & compiler extension built on [Blood](https://github.com/anomalyco/blood) and Z3, featuring a Specification Integrity System (SIS).**
 
 > **Status:** Early prototype (`v0.2`). Implements separate `.spec.ax` / `.impl.ax` compilation, static type & effect checking, checked `i64` arithmetic VCs, inter-procedural contract composition, Z3 SMT-LIB2 verification, canonical AST Merkle hashing, hashed `axiom.json` configs, formal refinement checking, tamper-evident `.proof.json` manifests, contracted OS/network/thread stdlib bindings, and fail-closed native executable compilation (`blood axiom build`).

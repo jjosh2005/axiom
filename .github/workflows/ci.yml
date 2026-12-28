@@ -1,0 +1,105 @@
+name: Axiom CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  python-verify-fuzz-security:
+    name: Python Prototype, Hypothesis Fuzzer & Bandit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout axiom
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Z3, Hypothesis, and Bandit
+        run: python -m pip install --upgrade pip z3-solver hypothesis bandit
+
+      - name: Bandit static security scan (all severities)
+        run: bandit -r prototype-py/src -l
+
+      - name: Run acceptance + Hypothesis fuzzing & security red-team tests
+        working-directory: prototype-py
+        env:
+          PYTHONPATH: src
+        run: python -m unittest discover -s tests -v
+
+      - name: CLI end-to-end smoke check (approve, verify, check-proof, refine)
+        working-directory: prototype-py
+        env:
+          PYTHONPATH: src
+        run: |
+          python -m axiom approve ../examples/math.spec.ax --lock /tmp/ci_math.sis.lock --approver ci-bot
+          python -m axiom verify ../examples/math.spec.ax ../examples/math.impl.ax --lock /tmp/ci_math.sis.lock --proof /tmp/ci_math.proof.json
+          python -m axiom check-proof ../examples/math.spec.ax ../examples/math.impl.ax --lock /tmp/ci_math.sis.lock --proof /tmp/ci_math.proof.json
+          if python -m axiom refine ../examples/math.spec.ax ../examples/math_v2_weakened.spec.ax; then
+            echo "ERROR: refine should have rejected weakened spec!"
+            exit 1
+          fi
+
+  blood-extension-verify:
+    name: Blood Compiler Extension, Native Z3 & Fuzz Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout axiom
+        uses: actions/checkout@v4
+
+      - name: Install Clang, LLD, and Z3
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld z3
+          clang --version
+          z3 --version
+
+      - name: Install Blood toolchain
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Clone anomalyco/blood and apply Axiom extension + driver patch
+        run: |
+          git clone --depth 1 https://github.com/anomalyco/blood.git /tmp/blood-fork
+          mkdir -p /tmp/blood-fork/compiler/axiom
+          cp compiler/axiom/*.blood /tmp/blood-fork/compiler/axiom/
+          git -C /tmp/blood-fork apply --check "$GITHUB_WORKSPACE/patches/blood-driver.patch"
+          git -C /tmp/blood-fork apply "$GITHUB_WORKSPACE/patches/blood-driver.patch"
+
+      - name: Typecheck & ownership-check compiler/axiom and driver
+        working-directory: /tmp/blood-fork
+        run: blood --db /tmp/blood-ci-db check compiler/axiom/ compiler/drive/cli_parse.blood compiler/drive/cli.blood compiler/drive/query_v2.blood
+
+      - name: Run pure-Blood BIR VM tests (4 tests)
+        working-directory: /tmp/blood-fork
+        run: blood --db /tmp/blood-ci-db test --engine vm compiler/axiom/axiom_vm_tests.blood
+
+      - name: Run native Blood + Z3 acceptance tests (13 tests)
+        working-directory: /tmp/blood-fork
+        run: blood --db /tmp/blood-ci-db test compiler/axiom/axiom_tests.blood
+
+      - name: Run native Blood fuzz & security red-team suite (10 tests)
+        working-directory: /tmp/blood-fork
+        run: blood --db /tmp/blood-ci-db test compiler/axiom/axiom_fuzz_security_tests.blood
+
+  script-syntax:
+    name: Installer Script Syntax Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout axiom
+        uses: actions/checkout@v4
+
+      - name: Check bash installer syntax
+        run: bash -n scripts/install-blood-axiom.sh
+
+      - name: Check PowerShell installer syntax
+        run: |
+          pwsh -Command '$errs = $null; [System.Management.Automation.Language.Parser]::ParseFile("scripts/install-blood-axiom.ps1", [ref]$null, [ref]$errs) | Out-Null; if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_ }; exit 1 }; Write-Host "PS1 syntax OK"'
