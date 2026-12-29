@@ -443,6 +443,47 @@ def _exec_stmts(
     raise ValueError(f"Unsupported statement: {type(stmt).__name__}")
 
 
+def _collect_uninterpreted_consts(expr: z3.ExprRef, out: dict[str, str]) -> None:
+    if expr.num_args() == 0:
+        if expr.decl().kind() == z3.Z3_OP_UNINTERPRETED:
+            out[expr.sexpr()] = str(expr.sort().sexpr())
+        return
+    for idx in range(expr.num_args()):
+        _collect_uninterpreted_consts(expr.arg(idx), out)
+
+
+def _z3_expr_to_flat_smt2(expr: z3.ExprRef) -> str:
+    """Serializes a Z3 AST to flat, `let`-free SMT-LIB2 2.6 compatible with Carcara & cvc5."""
+    if z3.is_int_value(expr):
+        val = expr.as_long()
+        return f"(- {-val})" if val < 0 else str(val)
+    if z3.is_true(expr):
+        return "true"
+    if z3.is_false(expr):
+        return "false"
+    if expr.num_args() == 0:
+        return str(expr.sexpr())
+    op = expr.decl().name()
+    if op == "if":
+        op = "ite"
+    args = " ".join(_z3_expr_to_flat_smt2(expr.arg(i)) for i in range(expr.num_args()))
+    return f"({op} {args})"
+
+
+def _z3_solver_to_flat_smt2(solver: z3.Solver) -> str:
+    assertions = list(solver.assertions())
+    decls: dict[str, str] = {}
+    for a in assertions:
+        _collect_uninterpreted_consts(a, decls)
+    lines = ["(set-logic ALL)"]
+    for name in sorted(decls):
+        lines.append(f"(declare-const {name} {decls[name]})")
+    for a in assertions:
+        lines.append(f"(assert {_z3_expr_to_flat_smt2(a)})")
+    lines.append("(check-sat)")
+    return "\n".join(lines) + "\n"
+
+
 def check_validity(
     assumptions: list[z3.BoolRef],
     goal: z3.BoolRef,
@@ -458,7 +499,7 @@ def check_validity(
     for a in assumptions:
         solver.add(a)
     solver.add(z3.Not(goal))
-    smt2 = f"(set-logic ALL)\n{solver.sexpr()}(check-sat)\n"
+    smt2 = _z3_solver_to_flat_smt2(solver)
 
     if force_unknown:
         return ObligationResult(
