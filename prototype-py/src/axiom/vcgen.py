@@ -458,7 +458,7 @@ def check_validity(
     for a in assumptions:
         solver.add(a)
     solver.add(z3.Not(goal))
-    smt2 = solver.to_smt2()
+    smt2 = f"(set-logic ALL)\n{solver.sexpr()}(check-sat)\n"
 
     if force_unknown:
         return ObligationResult(

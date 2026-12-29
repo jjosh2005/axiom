@@ -52,9 +52,11 @@ def generate_alethe_proof(smt2: str, *, tlimit_ms: int = 5000) -> tuple[str, str
     solver = cvc5.Solver(tm)
     solver.setOption("produce-proofs", "true")
     solver.setOption("proof-format-mode", "alethe")
+    solver.setOption("proof-granularity", "dsl-rewrite")
     solver.setOption("proof-alethe-res-pivots", "true")
     solver.setOption("tlimit-per", str(tlimit_ms))
-    solver.setLogic("ALL")
+    if "(set-logic " not in smt2:
+        solver.setLogic("ALL")
 
     parser = cvc5.InputParser(solver)
     sm = parser.getSymbolManager()
@@ -104,7 +106,8 @@ def check_alethe_with_carcara(
             check=False,
         )
         combined = (proc.stdout + "\n" + proc.stderr).strip()
-        if proc.returncode == 0 and "valid" in combined.lower() and "invalid" not in combined.lower():
+        lower = combined.lower()
+        if proc.returncode == 0 and "valid" in lower and "invalid" not in lower and "holey" not in lower:
             return True, combined
         return False, combined or f"carcara exited with code {proc.returncode}"
 

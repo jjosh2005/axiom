@@ -35,7 +35,8 @@ def solve_smt2_with_cvc5(smt2: str, *, tlimit_ms: int = 5000) -> tuple[str, str]
     solver.setOption("produce-proofs", "true")
     solver.setOption("proof-format-mode", "alethe")
     solver.setOption("tlimit-per", str(tlimit_ms))
-    solver.setLogic("ALL")
+    if "(set-logic " not in smt2:
+        solver.setLogic("ALL")
 
     parser = cvc5.InputParser(solver)
     sm = parser.getSymbolManager()
