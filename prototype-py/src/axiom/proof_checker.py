@@ -83,14 +83,21 @@ def generate_alethe_proof(smt2: str, *, tlimit_ms: int = 5000) -> tuple[str, str
     return last_status, alethe_proof
 
 
+def default_rare_file() -> Path:
+    """Returns the bundled audited RARE rewrite definitions for Carcara."""
+    return Path(__file__).resolve().parent / "data" / "axiom_core.rare"
+
+
 def check_alethe_with_carcara(
     smt2: str,
     alethe_proof: str,
     *,
     carcara_bin: Path,
+    rare_file: Path | None = None,
     timeout_s: int = 30,
 ) -> tuple[bool, str]:
     """Independently checks an Alethe proof certificate against its SMT-LIB2 problem using Carcara."""
+    rare = rare_file if rare_file is not None else default_rare_file()
     with tempfile.TemporaryDirectory(prefix="axiom_carcara_") as tmpdir:
         tmp = Path(tmpdir)
         prob_path = tmp / "problem.smt2"
@@ -98,8 +105,12 @@ def check_alethe_with_carcara(
         prob_path.write_text(smt2, encoding="utf-8")
         proof_path.write_text(alethe_proof, encoding="utf-8")
 
+        cmd = [str(carcara_bin), "check", str(proof_path), str(prob_path)]
+        if rare.is_file():
+            cmd.extend(["--rare-file", str(rare)])
+
         proc = subprocess.run(  # noqa: S603  # nosec B603
-            [str(carcara_bin), "check", str(proof_path), str(prob_path)],
+            cmd,
             capture_output=True,
             text=True,
             timeout=timeout_s,
