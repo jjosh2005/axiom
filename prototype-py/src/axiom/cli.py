@@ -6,7 +6,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from .governance import GovernanceError, generate_ed25519_keypair
+from .governance import GovernanceError, generate_ed25519_keypair, load_key_registry, registry_canonical_hash, revoke_key
 from .parser import parse_impl, parse_spec
 from .proof_checker import certify_verify_results
 from .sis import (
@@ -30,6 +30,8 @@ def cmd_keygen(args: argparse.Namespace) -> int:
             registry_path=Path(args.keys) if args.keys else None,
             role=args.role,
             min_approvals=args.min_approvals,
+            project_id=args.project_id,
+            policy_version=args.policy_version,
         )
     except GovernanceError as exc:
         print(f"[KEYGEN ERROR] {exc}")
@@ -37,7 +39,31 @@ def cmd_keygen(args: argparse.Namespace) -> int:
     print(f"[KEYGEN] key_id={args.id} public_key={pub_hex}")
     print(f"[KEYGEN] wrote private seed -> {args.out_key} (keep secret; do not commit)")
     if args.keys:
-        print(f"[KEYGEN] registered public key -> {args.keys} (min_approvals={args.min_approvals})")
+        reg_h = registry_canonical_hash(load_key_registry(Path(args.keys)))
+        print(
+            f"[KEYGEN] registered public key -> {args.keys} "
+            f"(project={args.project_id}, policy_v={args.policy_version}, "
+            f"min_approvals={args.min_approvals}, registry_hash={reg_h})"
+        )
+    return 0
+
+
+def cmd_revoke_key(args: argparse.Namespace) -> int:
+    try:
+        revoke_key(
+            Path(args.keys),
+            key_id=args.id,
+            bump_policy_version=args.bump_policy,
+        )
+        reg = load_key_registry(Path(args.keys))
+        reg_h = registry_canonical_hash(reg)
+    except GovernanceError as exc:
+        print(f"[REVOKE ERROR] {exc}")
+        return 1
+    print(
+        f"[REVOKED] key_id={args.id} in {args.keys} "
+        f"(policy_version={reg.policy_version}, registry_hash={reg_h})"
+    )
     return 0
 
 
@@ -53,6 +79,18 @@ def cmd_approve(args: argparse.Namespace) -> int:
     prev_spec = (
         parse_spec(Path(args.prev_spec).read_text(encoding="utf-8")) if args.prev_spec else None
     )
+    proj_id = args.project_id
+    pol_ver = args.policy_version
+    reg_hash = ""
+    if args.keys:
+        try:
+            reg = load_key_registry(Path(args.keys))
+            proj_id = reg.project_id
+            pol_ver = reg.policy_version
+            reg_hash = registry_canonical_hash(reg)
+        except GovernanceError as exc:
+            print(f"[GOVERNANCE-BLOCKED] {exc}")
+            return 1
     try:
         lock_data = approve_spec_file(
             spec_file,
@@ -63,6 +101,9 @@ def cmd_approve(args: argparse.Namespace) -> int:
             prev_spec=prev_spec,
             allow_breaking=args.allow_breaking,
             co_sign=args.co_sign,
+            project_id=proj_id,
+            policy_version=pol_ver,
+            registry_hash=reg_hash,
         )
     except GovernanceError as exc:
         print(f"[GOVERNANCE-BLOCKED] {exc}")
@@ -206,7 +247,15 @@ def main(argv: list[str] | None = None) -> int:
     p_key.add_argument("--keys", default=None, help="Trusted public-key registry (.sis.keys.json)")
     p_key.add_argument("--role", default="spec-owner")
     p_key.add_argument("--min-approvals", type=int, default=1)
+    p_key.add_argument("--project-id", default="default", help="Project/repo identity bound into signatures")
+    p_key.add_argument("--policy-version", type=int, default=1)
     p_key.set_defaults(func=cmd_keygen)
+
+    p_rev = sub.add_parser("revoke-key", help="Revoke a reviewer key in .sis.keys.json")
+    p_rev.add_argument("--id", required=True, help="Key ID to revoke")
+    p_rev.add_argument("--keys", required=True, help="Trusted public-key registry (.sis.keys.json)")
+    p_rev.add_argument("--bump-policy", action="store_true", help="Also increment policy_version")
+    p_rev.set_defaults(func=cmd_revoke_key)
 
     p_app = sub.add_parser("approve", help="Approve (and optionally Ed25519-sign) a .spec.ax file")
     p_app.add_argument("spec")
@@ -214,6 +263,9 @@ def main(argv: list[str] | None = None) -> int:
     p_app.add_argument("--approver", default="spec-owner")
     p_app.add_argument("--key", default=None, help="Ed25519 private seed file to sign the lockfile")
     p_app.add_argument("--key-id", default=None, help="Key ID matching .sis.keys.json (defaults to --approver)")
+    p_app.add_argument("--keys", default=None, help="Optional .sis.keys.json to bind project_id/policy_version/registry_hash")
+    p_app.add_argument("--project-id", default="default")
+    p_app.add_argument("--policy-version", type=int, default=1)
     p_app.add_argument("--prev-spec", default=None, help="Previous .spec.ax for transactional refinement check")
     p_app.add_argument("--allow-breaking", action="store_true", help="Explicitly sign a breaking spec change")
     p_app.add_argument("--co-sign", action="store_true", help="Append signature to existing .sis.lock for m-of-n")

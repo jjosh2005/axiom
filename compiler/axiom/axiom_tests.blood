@@ -604,5 +604,24 @@ spec fn inc(x: i64) -> i64
         let val = validate_proof_artifact_governed(spec_v1, impl_f, "inc.lock", "inc.proof.json", "team.keys.json", cfg)?
         assert val.valid
         assert val.authenticated_approval
+
+        // Cross-project replay attack: lockfile signed for project "org/a" rejected under "org/b"
+        let pub_a = generate_ed25519_keypair_scoped("alice", "a.key", "reg_a.json", "spec-owner", 1u64, "org/a", 1u64)?
+        let _ = register_public_key("reg_b.json", "alice", pub_a, "spec-owner", 1u64, "org/b", 1u64)?
+        let reg_a = load_key_registry("reg_a.json")?
+        let _ = approve_spec_file_governed(spec_v1, "proj_a.lock", cfg, ApproveOptions {
+            approver: "alice",
+            key_path: "a.key",
+            key_id: "alice",
+            project_id: "org/a",
+            policy_version: 1u64,
+            registry_hash: registry_canonical_hash(reg_a),
+        })?
+        assert check_spec_approval_governed(spec_v1, "proj_a.lock", "reg_a.json", cfg)?.approved
+        assert !check_spec_approval_governed(spec_v1, "proj_a.lock", "reg_b.json", cfg)?.approved
+
+        // Key revocation immediately invalidates Alice's signature
+        let _ = revoke_key_in_registry("reg_a.json", "alice", false)?
+        assert !check_spec_approval_governed(spec_v1, "proj_a.lock", "reg_a.json", cfg)?.approved
     }
 }

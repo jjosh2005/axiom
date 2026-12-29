@@ -1,4 +1,5 @@
-/// Layer 1: Cryptographic Specification Governance (RFC 8032 Ed25519 key registries & signatures).
+/// Layer 1: Cryptographic Specification Governance (RFC 8032 Ed25519 key registries,
+/// anti-replay project/policy binding, key revocation, and m-of-n threshold signatures).
 /// Byte-for-byte interoperable with the Python Axiom v0.3 governance module.
 namespace blood.axiom;
 
@@ -12,8 +13,11 @@ pub struct AuthorizedKey {
 @derive(std.Json)
 pub struct KeyRegistry {
     pub format_version: str = "0.3"
+    pub project_id: str = "default"
+    pub policy_version: u64 = 1u64
     pub min_approvals: u64 = 1u64
     pub authorized_keys: Vec<AuthorizedKey> = []
+    pub revoked_keys: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -76,8 +80,27 @@ priv fn hex_to_64(hex_str: str, label: str) -> [u8; 64] fails { AxiomError } {
     out
 }
 
+/// Computes a canonical SHA-256 fingerprint of a trusted key registry (trust-root hash).
+pub fn registry_canonical_hash(reg: KeyRegistry) -> str {
+    let key_entries: Vec<str> = []
+    for k in reg.authorized_keys {
+        key_entries.push("${k.key_id}:${k.public_key_hex}:${k.role}")
+    }
+    let sorted_keys = sorted_unique(key_entries)
+    let sorted_rev = sorted_unique(reg.revoked_keys)
+    let pol_s: str = ""
+    std.text.push_u64(mut pol_s, reg.policy_version)
+    let min_s: str = ""
+    std.text.push_u64(mut min_s, reg.min_approvals)
+    let canonical = "v=${reg.format_version}|proj=${reg.project_id}|pol=$pol_s|min=$min_s|keys=${std.text.join(sorted_keys, ",")}|revoked=${std.text.join(sorted_rev, ",")}"
+    sha256_hex(canonical)
+}
+
 /// Domain-separated canonical payload signed by Ed25519 (byte-identical to Python `governance.py`).
+/// Binds approvals to `project_id` and `policy_version` to prevent cross-project / cross-policy replay.
 pub fn canonical_approval_payload(
+    project_id: str,
+    policy_version: u64,
     fn_name: str,
     version: str,
     spec_hash: str,
@@ -86,13 +109,17 @@ pub fn canonical_approval_payload(
     breaking_change: bool,
 ) -> Vec<u8> {
     let brk = if breaking_change { "true" } else { "false" }
-    let msg = "axiom-sis-v0.3|fn=$fn_name|ver=$version|spec=$spec_hash|cfg=$cfg_hash|key=$key_id|breaking=$brk"
+    let pol_s: str = ""
+    std.text.push_u64(mut pol_s, policy_version)
+    let msg = "axiom-sis-v0.3|proj=$project_id|pol=$pol_s|fn=$fn_name|ver=$version|spec=$spec_hash|cfg=$cfg_hash|key=$key_id|breaking=$brk"
     std.bytes.of_str(msg)
 }
 
 /// Signs a canonical approval payload using an RFC 8032 Ed25519 32-byte hex seed.
 pub fn sign_approval_entry(
     seed_hex: str,
+    project_id: str,
+    policy_version: u64,
     fn_name: str,
     version: str,
     spec_hash: str,
@@ -102,7 +129,16 @@ pub fn sign_approval_entry(
 ) -> str fails { AxiomError } {
     let seed: [u8; 32] = hex_to_32(seed_hex, "Ed25519 private seed")?
     defer std.mem.volatile_zero(mut seed)
-    let payload = canonical_approval_payload(fn_name, version, spec_hash, cfg_hash, key_id, breaking_change)
+    let payload = canonical_approval_payload(
+        project_id,
+        policy_version,
+        fn_name,
+        version,
+        spec_hash,
+        cfg_hash,
+        key_id,
+        breaking_change,
+    )
     let sig: [u8; 64] = std.crypto.ed25519_sign_bytes(seed, payload.view_of())
     bytes_to_hex(sig[0..64])
 }
@@ -111,6 +147,8 @@ pub fn sign_approval_entry(
 pub fn verify_approval_signature(
     pub_hex: str,
     sig_hex: str,
+    project_id: str,
+    policy_version: u64,
     fn_name: str,
     version: str,
     spec_hash: str,
@@ -126,7 +164,16 @@ pub fn verify_approval_signature(
         .Ok(s) => s
         .Err(_) => return false
     }
-    let payload = canonical_approval_payload(fn_name, version, spec_hash, cfg_hash, key_id, breaking_change)
+    let payload = canonical_approval_payload(
+        project_id,
+        policy_version,
+        fn_name,
+        version,
+        spec_hash,
+        cfg_hash,
+        key_id,
+        breaking_change,
+    )
     std.crypto.ed25519_verify_bytes(pub_key, payload.view_of(), sig[0..64]) is std.crypto.SignatureCheck.Valid
 }
 
@@ -145,6 +192,12 @@ pub fn load_key_registry(registry_path: str) -> KeyRegistry needs { std.sys.Fs }
     if reg.min_approvals < 1u64 {
         fail AxiomError.Governance { msg: "Invalid min_approvals in key registry (must be >= 1)" }
     }
+    if reg.policy_version < 1u64 {
+        fail AxiomError.Governance { msg: "Invalid policy_version in key registry (must be >= 1)" }
+    }
+    if reg.project_id == "" || reg.project_id.contains("|") {
+        fail AxiomError.Governance { msg: "Invalid project_id in key registry: '${reg.project_id}'" }
+    }
     if reg.authorized_keys.len() == 0 {
         fail AxiomError.Governance { msg: "Trusted key registry contains no authorized keys: $registry_path" }
     }
@@ -157,6 +210,16 @@ pub fn load_key_registry(registry_path: str) -> KeyRegistry needs { std.sys.Fs }
     reg
 }
 
+priv fn write_key_registry(registry_path: str, reg: KeyRegistry) needs { std.sys.Fs } fails { AxiomError } {
+    let raw = std.json.encode(reg)
+    let pretty = try { std.json.format_pretty(raw)? } catch {
+        std.json.Bad { .. } => raw
+    }
+    try { std.sys.write_text(registry_path, "$pretty\n")? } catch {
+        std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Failed writing key registry '$path'" }
+    }
+}
+
 /// Registers or updates an authorized public key in `.sis.keys.json`.
 pub fn register_public_key(
     registry_path: str,
@@ -164,22 +227,31 @@ pub fn register_public_key(
     pub_hex: str,
     role: str,
     min_approvals: u64,
+    project_id: str,
+    policy_version: u64,
 ) -> KeyRegistry needs { std.sys.Fs } fails { AxiomError } {
     if key_id == "" || key_id.contains("|") {
         fail AxiomError.Governance { msg: "Invalid key_id: '$key_id'" }
     }
-    if min_approvals < 1u64 {
-        fail AxiomError.Governance { msg: "min_approvals must be >= 1" }
+    if project_id == "" || project_id.contains("|") {
+        fail AxiomError.Governance { msg: "Invalid project_id: '$project_id'" }
+    }
+    if min_approvals < 1u64 || policy_version < 1u64 {
+        fail AxiomError.Governance { msg: "min_approvals and policy_version must be >= 1" }
     }
     let pub_bytes = hex_to_32(pub_hex, "public_key_hex")?
     let norm_hex = bytes_to_hex(pub_bytes[0..32])
     let existing: Vec<AuthorizedKey> = []
+    let revoked: Vec<str> = []
     if std.sys.Fs.exists(registry_path) ?? false {
         let cur = load_key_registry(registry_path)?
         for k in cur.authorized_keys {
             if k.key_id != key_id {
                 existing.push(k.clone())
             }
+        }
+        for r in cur.revoked_keys {
+            revoked.push(r.clone())
         }
     }
     existing.push(AuthorizedKey {
@@ -189,17 +261,36 @@ pub fn register_public_key(
     })
     let reg = KeyRegistry {
         format_version: "0.3",
+        project_id: project_id.clone(),
+        policy_version,
         min_approvals,
         authorized_keys: existing,
+        revoked_keys: sorted_unique(revoked),
     }
-    let raw = std.json.encode(reg)
-    let pretty = try { std.json.format_pretty(raw)? } catch {
-        std.json.Bad { .. } => raw
-    }
-    try { std.sys.write_text(registry_path, "$pretty\n")? } catch {
-        std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Failed writing key registry '$path'" }
-    }
+    write_key_registry(registry_path, reg)?
     reg
+}
+
+/// Revokes `key_id` in `.sis.keys.json`, optionally bumping `policy_version`.
+priv fn revoke_key_in_registry(
+    registry_path: str,
+    key_id: str,
+    bump_policy: bool,
+) -> KeyRegistry needs { std.sys.Fs } fails { AxiomError } {
+    let cur = load_key_registry(registry_path)?
+    let revoked = cur.revoked_keys.clone()
+    revoked.push(key_id.clone())
+    let next_pol = if bump_policy { cur.policy_version + 1u64 } else { cur.policy_version }
+    let updated = KeyRegistry {
+        format_version: cur.format_version,
+        project_id: cur.project_id,
+        policy_version: next_pol,
+        min_approvals: cur.min_approvals,
+        authorized_keys: cur.authorized_keys,
+        revoked_keys: sorted_unique(revoked),
+    }
+    write_key_registry(registry_path, updated)?
+    updated
 }
 
 /// Generates a fresh Ed25519 keypair from OS entropy, writes the hex seed to `priv_key_path`,
@@ -210,6 +301,19 @@ pub fn generate_ed25519_keypair(
     registry_path: str,
     role: str,
     min_approvals: u64,
+) -> str needs { std.sys.Fs, std.sys.Random } fails { AxiomError } {
+    generate_ed25519_keypair_scoped(key_id, priv_key_path, registry_path, role, min_approvals, "default", 1u64)?
+}
+
+/// Scoped variant of `generate_ed25519_keypair` binding `project_id` and `policy_version`.
+priv fn generate_ed25519_keypair_scoped(
+    key_id: str,
+    priv_key_path: str,
+    registry_path: str,
+    role: str,
+    min_approvals: u64,
+    project_id: str,
+    policy_version: u64,
 ) -> str needs { std.sys.Fs, std.sys.Random } fails { AxiomError } {
     if key_id == "" || key_id.contains("|") {
         fail AxiomError.Governance { msg: "Invalid key_id: '$key_id'" }
@@ -229,7 +333,7 @@ pub fn generate_ed25519_keypair(
         std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Failed writing private key '$path'" }
     }
     if registry_path != "" {
-        let _ = register_public_key(registry_path, key_id, pub_hex, role, min_approvals)?
+        let _ = register_public_key(registry_path, key_id, pub_hex, role, min_approvals, project_id, policy_version)?
     }
     pub_hex
 }

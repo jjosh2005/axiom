@@ -340,3 +340,35 @@ spec fn f(mut x: i64, mut y: i64) -> i64
         assert r_mod_bad.status == VerifyStatus.Refuted
     }
 }
+
+test "soundness: VIR rejects direct recursion, mutual recursion, and unimplemented spec calls" {
+    // 1. Direct recursion
+    let rec_s = parse_spec("spec fn lie(x: i64) -> i64 ensures { result == 42 }")?
+    let rec_i = parse_impl("fn lie(x: i64) -> i64 { return lie(x) }")?
+    let rec_rejected = match try lower_to_vir(rec_s, rec_i) {
+        .Ok(_) => false
+        .Err(AxiomError.TypeCheck { .. }) => true
+        .Err(_) => false
+    }
+    assert rec_rejected
+
+    // 2. Mutual recursion
+    let mut_s = parse_spec("spec fn ping(x: i64) -> i64 ensures { result == 1 }\nspec fn pong(x: i64) -> i64 ensures { result == 1 }")?
+    let mut_i = parse_impl("fn ping(x: i64) -> i64 { return pong(x) }\nfn pong(x: i64) -> i64 { return ping(x) }")?
+    let mut_rejected = match try lower_to_vir(mut_s, mut_i) {
+        .Ok(_) => false
+        .Err(AxiomError.TypeCheck { .. }) => true
+        .Err(_) => false
+    }
+    assert mut_rejected
+
+    // 3. Unimplemented spec callee
+    let unimp_s = parse_spec("spec fn oracle(x: i64) -> i64 ensures { result == 999 }\nspec fn caller(x: i64) -> i64 ensures { result == 999 }")?
+    let unimp_i = parse_impl("fn caller(x: i64) -> i64 { return oracle(x) }")?
+    let unimp_rejected = match try lower_to_vir(unimp_s, unimp_i) {
+        .Ok(_) => false
+        .Err(AxiomError.TypeCheck { .. }) => true
+        .Err(_) => false
+    }
+    assert unimp_rejected
+}

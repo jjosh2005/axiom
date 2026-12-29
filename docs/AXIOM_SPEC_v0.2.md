@@ -1,3 +1,5 @@
+> **Historical Document:** This `v0.2` specification has been superseded by the normative **[AXIOM_SPEC_v0.3.md](AXIOM_SPEC_v0.3.md)** (and [THREAT_MODEL.md](THREAT_MODEL.md)). It is retained for historical design traceability.
+
 # AXIOM
 ## Language and Compiler Technical Specification
 

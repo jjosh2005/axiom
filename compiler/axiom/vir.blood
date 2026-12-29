@@ -363,5 +363,93 @@ pub fn lower_to_vir(spec_file: SpecFile, impl_file: ImplFile) -> Vec<VerifiedFnI
         })
     }
 
+    check_call_graph_soundness(out, stds)?
     out
+}
+
+priv fn collect_expr_callees_vir(expr: AxiomExpr, mut out: Vec<str>) {
+    match expr {
+        AxiomExpr.Call { callee, args } => {
+            out.push(callee.clone())
+            for a in args { collect_expr_callees_vir(a, mut out) }
+        }
+        AxiomExpr.Unary { operand, .. } => collect_expr_callees_vir(operand, mut out)
+        AxiomExpr.Binary { left, right, .. } => {
+            collect_expr_callees_vir(left, mut out)
+            collect_expr_callees_vir(right, mut out)
+        }
+        AxiomExpr.IfExpr { cond, then_expr, else_expr } => {
+            collect_expr_callees_vir(cond, mut out)
+            collect_expr_callees_vir(then_expr, mut out)
+            collect_expr_callees_vir(else_expr, mut out)
+        }
+        _ => ()
+    }
+}
+
+priv fn collect_stmt_callees_vir(stmts: Vec<AxiomStmt>, mut out: Vec<str>) {
+    for stmt in stmts {
+        match stmt {
+            AxiomStmt.Let { value, .. } => collect_expr_callees_vir(value, mut out)
+            AxiomStmt.Return { value } => collect_expr_callees_vir(value, mut out)
+            AxiomStmt.If { cond, then_body, else_body } => {
+                collect_expr_callees_vir(cond, mut out)
+                collect_stmt_callees_vir(then_body, mut out)
+                collect_stmt_callees_vir(else_body, mut out)
+            }
+        }
+    }
+}
+
+priv fn dfs_call_cycle(
+    node: str,
+    edges: Map<str, Vec<str>>,
+    mut state: Map<str, u8>,
+) fails { AxiomError } {
+    state.insert(node.clone(), 1u8)
+    if edges.lookup(node) is Option.Some(neighbors) {
+        for nxt in neighbors {
+            let st = state.lookup(nxt) ?? 0u8
+            if st == 1u8 {
+                fail AxiomError.TypeCheck {
+                    msg: "Unsound recursion cycle involving '$nxt': recursive and mutually recursive calls are rejected until termination decreases measures are implemented"
+                }
+            }
+            if st == 0u8 {
+                dfs_call_cycle(nxt, edges, mut state)?
+            }
+        }
+    }
+    state.insert(node.clone(), 2u8)
+}
+
+priv fn check_call_graph_soundness(vir_fns: Vec<VerifiedFnIR>, stdlib: Map<str, FnSpec>) fails { AxiomError } {
+    let impl_names: Set<str> = Set.new<str>()
+    for fn_ir in vir_fns { let _ = impl_names.insert(fn_ir.name.clone()) }
+
+    let edges: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    for fn_ir in vir_fns {
+        let raw_callees: Vec<str> = []
+        collect_stmt_callees_vir(fn_ir.body, mut raw_callees)
+        let callees = sorted_unique(raw_callees)
+        let adj: Vec<str> = []
+        for c in callees {
+            if stdlib.contains(c) { continue }
+            if !impl_names.contains(c) {
+                fail AxiomError.TypeCheck {
+                    msg: "Unsound call in '${fn_ir.name}': callee '$c' has a spec but no implementation in .impl.ax"
+                }
+            }
+            adj.push(c.clone())
+        }
+        edges.insert(fn_ir.name.clone(), adj)
+    }
+
+    let state: Map<str, u8> = Map.new<str, u8>()
+    for fn_ir in vir_fns {
+        let st = state.lookup(fn_ir.name) ?? 0u8
+        if st == 0u8 {
+            dfs_call_cycle(fn_ir.name, edges, mut state)?
+        }
+    }
 }

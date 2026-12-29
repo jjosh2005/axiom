@@ -221,6 +221,73 @@ def check_spec_file(spec_file: SpecFile) -> dict[str, FnSpec]:
     return specs
 
 
+def _collect_expr_callees(expr: Expr, out: set[str]) -> None:
+    if isinstance(expr, CallExpr):
+        out.add(expr.callee)
+        for arg in expr.args:
+            _collect_expr_callees(arg, out)
+    elif isinstance(expr, UnaryOp):
+        _collect_expr_callees(expr.operand, out)
+    elif isinstance(expr, BinaryOp):
+        _collect_expr_callees(expr.left, out)
+        _collect_expr_callees(expr.right, out)
+    elif isinstance(expr, IfExpr):
+        _collect_expr_callees(expr.cond, out)
+        _collect_expr_callees(expr.then_expr, out)
+        _collect_expr_callees(expr.else_expr, out)
+
+
+def _collect_stmt_callees(stmts: tuple[Stmt, ...], out: set[str]) -> None:
+    for stmt in stmts:
+        if isinstance(stmt, (LetStmt, ReturnStmt)):
+            _collect_expr_callees(stmt.value, out)
+        elif isinstance(stmt, IfStmt):
+            _collect_expr_callees(stmt.cond, out)
+            _collect_stmt_callees(stmt.then_body, out)
+            _collect_stmt_callees(stmt.else_body, out)
+
+
+def _check_call_graph_soundness(vir_list: list[VerifiedFnIR]) -> None:
+    """Fail-closed call-graph soundness check:
+    1. Every called function must have an implementation in .impl.ax (no unverified axioms).
+    2. Call graph must be acyclic (rejects direct and mutual recursion until termination
+       `decreases` measures are implemented).
+    """
+    impl_names = {fn.name for fn in vir_list}
+    edges: dict[str, set[str]] = {}
+    for fn in vir_list:
+        callees: set[str] = set()
+        _collect_stmt_callees(fn.body, callees)
+        for callee in sorted(callees):
+            if callee not in impl_names:
+                raise TypeCheckError(
+                    f"Unsound call in {fn.name!r}: callee {callee!r} has a spec but no implementation in .impl.ax"
+                )
+        edges[fn.name] = callees
+
+    # 3-color DFS: 0 = unvisited, 1 = visiting, 2 = done
+    state: dict[str, int] = dict.fromkeys(edges, 0)
+
+    def dfs(node: str, stack: list[str]) -> None:
+        state[node] = 1
+        stack.append(node)
+        for nxt in sorted(edges[node]):
+            if state[nxt] == 1:
+                cycle = " -> ".join([*stack[stack.index(nxt) :], nxt])
+                raise TypeCheckError(
+                    f"Unsound recursion cycle ({cycle}): recursive and mutually recursive calls "
+                    f"are rejected until termination decreases measures are implemented"
+                )
+            if state[nxt] == 0:
+                dfs(nxt, stack)
+        stack.pop()
+        state[node] = 2
+
+    for name in sorted(edges):
+        if state[name] == 0:
+            dfs(name, [])
+
+
 def lower_to_vir(spec_file: SpecFile, impl_file: ImplFile) -> list[VerifiedFnIR]:
     """Type-checks, effect-checks, and lowers spec + impl into Typed VIR."""
     specs = check_spec_file(spec_file)
@@ -307,4 +374,5 @@ def lower_to_vir(spec_file: SpecFile, impl_file: ImplFile) -> list[VerifiedFnIR]
             )
         )
 
+    _check_call_graph_soundness(vir_list)
     return vir_list

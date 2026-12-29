@@ -62,16 +62,21 @@ jobs:
         env:
           PYTHONPATH: src
         run: |
-          python -m axiom keygen --id ci-owner --out-key /tmp/ci_owner.key --keys /tmp/ci.sis.keys.json --min-approvals 1
-          python -m axiom approve ../examples/math.spec.ax --lock /tmp/ci_math.sis.lock --key /tmp/ci_owner.key --key-id ci-owner
+          python -m axiom keygen --id ci-owner --out-key /tmp/ci_owner.key --keys /tmp/ci.sis.keys.json --min-approvals 1 --project-id jjosh2005/axiom --policy-version 1
+          python -m axiom approve ../examples/math.spec.ax --lock /tmp/ci_math.sis.lock --key /tmp/ci_owner.key --key-id ci-owner --keys /tmp/ci.sis.keys.json
           python -m axiom verify ../examples/math.spec.ax ../examples/math.impl.ax --lock /tmp/ci_math.sis.lock --keys /tmp/ci.sis.keys.json --proof /tmp/ci_math.proof.json --certify
           python -m axiom check-proof ../examples/math.spec.ax ../examples/math.impl.ax --lock /tmp/ci_math.sis.lock --keys /tmp/ci.sis.keys.json --proof /tmp/ci_math.proof.json --require-proof-checked
-          if python -m axiom approve ../examples/math_v2_weakened.spec.ax --lock /tmp/ci_weak.sis.lock --key /tmp/ci_owner.key --key-id ci-owner --prev-spec ../examples/math.spec.ax; then
+          if python -m axiom approve ../examples/math_v2_weakened.spec.ax --lock /tmp/ci_weak.sis.lock --key /tmp/ci_owner.key --key-id ci-owner --keys /tmp/ci.sis.keys.json --prev-spec ../examples/math.spec.ax; then
             echo "ERROR: transactional approve should have rejected weakened spec!"
             exit 1
           fi
           if python -m axiom refine ../examples/math.spec.ax ../examples/math_v2_weakened.spec.ax; then
             echo "ERROR: refine should have rejected weakened spec!"
+            exit 1
+          fi
+          python -m axiom revoke-key --id ci-owner --keys /tmp/ci.sis.keys.json --bump-policy
+          if python -m axiom check-proof ../examples/math.spec.ax ../examples/math.impl.ax --lock /tmp/ci_math.sis.lock --keys /tmp/ci.sis.keys.json --proof /tmp/ci_math.proof.json; then
+            echo "ERROR: revoked key should have invalidated check-proof!"
             exit 1
           fi
 

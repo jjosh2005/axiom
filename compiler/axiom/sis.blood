@@ -187,6 +187,9 @@ pub struct LockEntry {
 @derive(std.Json)
 pub struct SisLockFile {
     pub format_version: str
+    pub project_id: str = "default"
+    pub policy_version: u64 = 1u64
+    pub registry_hash: str = ""
     pub config_hash: str = ""
     pub functions: Vec<LockEntry>
 }
@@ -204,6 +207,9 @@ pub struct ApproveOptions {
     pub prev_spec_path: str = ""
     pub allow_breaking: bool = false
     pub co_sign: bool = false
+    pub project_id: str = "default"
+    pub policy_version: u64 = 1u64
+    pub registry_hash: str = ""
 }
 
 /// Writes or co-signs an approved `.sis.lock` JSON registry bound to `cfg`'s canonical config hash.
@@ -263,8 +269,10 @@ pub fn approve_spec_file_governed(
         let prev_lock = try { std.json.decode<SisLockFile>(prev_lock_raw)? } catch {
             std.json.Bad { .. } => fail AxiomError.Json { msg: "Malformed lockfile JSON: $lock_path" }
         }
-        for pe in prev_lock.functions {
-            existing_entries.insert(pe.name.clone(), pe.clone())
+        if prev_lock.project_id == opts.project_id && prev_lock.policy_version == opts.policy_version {
+            for pe in prev_lock.functions {
+                existing_entries.insert(pe.name.clone(), pe.clone())
+            }
         }
     }
 
@@ -288,6 +296,8 @@ pub fn approve_spec_file_governed(
         if seed_hex != "" {
             let sig_hex = sign_approval_entry(
                 seed_hex,
+                opts.project_id,
+                opts.policy_version,
                 fn_spec.name,
                 fn_spec.version,
                 m_hash,
@@ -309,6 +319,9 @@ pub fn approve_spec_file_governed(
     }
     let lock = SisLockFile {
         format_version: "0.3",
+        project_id: opts.project_id.clone(),
+        policy_version: opts.policy_version,
+        registry_hash: opts.registry_hash.clone(),
         config_hash: cfg_h,
         functions: entries,
     }
@@ -371,6 +384,7 @@ pub fn check_spec_approval_governed(
     let need_sigs = keys_path != "" || cfg.require_signed_approvals
     let reg_opt: Option<KeyRegistry> = Option.None
     let auth_map: Map<str, str> = Map.new<str, str>()
+    let revoked_set: Set<str> = Set.new<str>()
     if need_sigs {
         if keys_path == "" {
             return ApprovalCheckResult {
@@ -384,8 +398,21 @@ pub fn check_spec_approval_governed(
             .Err(AxiomError.Governance { msg }) => return ApprovalCheckResult { approved: false, authenticated: false, errors: [msg] }
             .Err(other) => fail other
         }
+        let cur_reg_hash = registry_canonical_hash(reg)
+        if lock.registry_hash != "" && lock.registry_hash != cur_reg_hash {
+            errors.push("Lockfile registry_hash does not match current trusted key registry (re-approval required).")
+        }
+        if lock.project_id != reg.project_id {
+            errors.push("Cross-project replay blocked: lockfile project_id='${lock.project_id}' != registry project_id='${reg.project_id}'.")
+        }
+        if lock.policy_version != reg.policy_version {
+            errors.push("Governance policy version mismatch: lockfile policy_version=${lock.policy_version} != registry policy_version=${reg.policy_version}.")
+        }
         for ak in reg.authorized_keys {
             auth_map.insert(ak.key_id.clone(), ak.public_key_hex.clone())
+        }
+        for rk in reg.revoked_keys {
+            let _ = revoked_set.insert(rk.clone())
         }
         reg_opt = Option.Some(reg)
     }
@@ -407,10 +434,13 @@ pub fn check_spec_approval_governed(
                     }
                     let valid_signers: Set<str> = Set.new<str>()
                     for s in entry.signatures {
+                        if revoked_set.contains(s.key_id) { continue }
                         if auth_map.lookup(s.key_id) is Option.Some(pub_hex) {
                             if verify_approval_signature(
                                 pub_hex,
                                 s.signature_hex,
+                                reg.project_id,
+                                reg.policy_version,
                                 fn_spec.name,
                                 fn_spec.version,
                                 cur_hash,
@@ -423,7 +453,7 @@ pub fn check_spec_approval_governed(
                         }
                     }
                     if valid_signers.len() < reg.min_approvals {
-                        errors.push("Specification '${fn_spec.name}' lacks required Ed25519 approvals: got ${valid_signers.len()} valid authorized signature(s), need ${reg.min_approvals}.")
+                        errors.push("Specification '${fn_spec.name}' lacks required Ed25519 approvals: got ${valid_signers.len()} valid non-revoked authorized signature(s), need ${reg.min_approvals}.")
                     }
                 }
             }

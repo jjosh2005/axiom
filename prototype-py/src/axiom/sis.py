@@ -34,6 +34,7 @@ from .ast_nodes import (
 from .governance import (
     GovernanceError,
     load_key_registry,
+    registry_canonical_hash,
     sign_approval_entry,
     verify_approval_signature,
 )
@@ -195,6 +196,9 @@ def approve_spec_file(
     prev_spec: SpecFile | None = None,
     allow_breaking: bool = False,
     co_sign: bool = False,
+    project_id: str = "default",
+    policy_version: int = 1,
+    registry_hash: str = "",
 ) -> dict[str, Any]:
     """Writes or co-signs a .sis.lock approval registry for all functions in spec_file.
 
@@ -229,11 +233,18 @@ def approve_spec_file(
     existing_fns: dict[str, Any] = {}
     if co_sign and lock_path.exists():
         existing_data = json.loads(lock_path.read_text(encoding="utf-8"))
-        existing_fns = existing_data.get("functions", {})
+        if (
+            existing_data.get("project_id", "default") == project_id
+            and int(existing_data.get("policy_version", 1)) == policy_version
+        ):
+            existing_fns = existing_data.get("functions", {})
 
     now = datetime.now(UTC).isoformat()
     lock_data: dict[str, Any] = {
         "format_version": "0.3",
+        "project_id": project_id,
+        "policy_version": policy_version,
+        "registry_hash": registry_hash,
         "config_hash": config_hash,
         "functions": {},
     }
@@ -261,6 +272,8 @@ def approve_spec_file(
                 config_hash=config_hash,
                 key_id=signer_id,
                 breaking_change=allow_breaking,
+                project_id=project_id,
+                policy_version=policy_version,
             )
             sigs.append({"key_id": signer_id, "signature_hex": sig_hex})
         lock_data["functions"][fn.name] = {
@@ -283,11 +296,13 @@ def check_spec_approval(
     *,
     keys_path: Path | None = None,
     config_hash: str = "",
+    expected_registry_hash: str = "",
 ) -> ApprovalCheckResult:
     """Checks that every function in spec_file has a matching Approved entry in .sis.lock.
 
     When `keys_path` is provided, cryptographically enforces Ed25519 signatures from at least
-    `min_approvals` distinct authorized keys in `.sis.keys.json`.
+    `min_approvals` distinct non-revoked authorized keys in `.sis.keys.json`, bound to
+    `project_id` and `policy_version`.
     """
     if not lock_path.exists():
         return ApprovalCheckResult(
@@ -306,11 +321,33 @@ def check_spec_approval(
         )
 
     registry = None
+    reg_hash = ""
     if keys_path is not None:
         try:
             registry = load_key_registry(keys_path)
+            reg_hash = registry_canonical_hash(registry)
         except GovernanceError as exc:
             return ApprovalCheckResult(approved=False, authenticated=False, errors=[str(exc)])
+        if expected_registry_hash and reg_hash != expected_registry_hash:
+            errors.append(
+                f"Trusted key registry hash mismatch: expected {expected_registry_hash[:12]}..., "
+                f"got {reg_hash[:12]}... (possible registry tampering)."
+            )
+        lock_reg_hash = str(lock_data.get("registry_hash", ""))
+        if lock_reg_hash and lock_reg_hash != reg_hash:
+            errors.append(
+                "Lockfile registry_hash does not match current trusted key registry (re-approval required)."
+            )
+        lock_proj = str(lock_data.get("project_id", "default"))
+        if lock_proj != registry.project_id:
+            errors.append(
+                f"Cross-project replay blocked: lockfile project_id={lock_proj!r} != registry project_id={registry.project_id!r}."
+            )
+        lock_pol = int(lock_data.get("policy_version", 1))
+        if lock_pol != registry.policy_version:
+            errors.append(
+                f"Governance policy version mismatch: lockfile policy_version={lock_pol} != registry policy_version={registry.policy_version}."
+            )
 
     for fn in spec_file.functions:
         current_hash = spec_merkle_hash(fn, all_specs)
@@ -347,6 +384,8 @@ def check_spec_approval(
                         continue
                     kid = str(sig_item.get("key_id", ""))
                     sig_hex = str(sig_item.get("signature_hex", ""))
+                    if kid in registry.revoked_keys:
+                        continue
                     auth_key = registry.authorized_keys.get(kid)
                     if auth_key is None:
                         continue
@@ -359,12 +398,14 @@ def check_spec_approval(
                         config_hash=lock_cfg,
                         key_id=kid,
                         breaking_change=breaking,
+                        project_id=registry.project_id,
+                        policy_version=registry.policy_version,
                     ):
                         valid_signers.add(kid)
             if len(valid_signers) < registry.min_approvals:
                 errors.append(
                     f"Specification {fn.name!r} lacks required Ed25519 approvals: "
-                    f"got {len(valid_signers)} valid authorized signature(s), need {registry.min_approvals}."
+                    f"got {len(valid_signers)} valid non-revoked authorized signature(s), need {registry.min_approvals}."
                 )
 
     ok = len(errors) == 0

@@ -14,7 +14,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from axiom.governance import GovernanceError, generate_ed25519_keypair
+from axiom.governance import (
+    GovernanceError,
+    generate_ed25519_keypair,
+    load_key_registry,
+    registry_canonical_hash,
+    revoke_key,
+)
 from axiom.parser import parse_impl, parse_spec
 from axiom.proof_checker import certify_verify_results, resolve_carcara_binary
 from axiom.sis import (
@@ -303,6 +309,70 @@ class TestAxiomV03GovernanceAndProofs(unittest.TestCase):
             )
             self.assertTrue(val_checked.valid, val_checked.errors)
             self.assertTrue(val_checked.proof_checked)
+
+    def test_06_key_revocation_cross_project_replay_and_registry_tampering(self) -> None:
+        spec = parse_spec(
+            """
+            spec fn inc(x: i64) -> i64
+                version "1.0"
+                requires { x < i64::MAX }
+                ensures { result == x + 1 }
+            """
+        )
+        alice_key = self.tmp / "alice.key"
+        reg_a = self.tmp / "repo_a.keys.json"
+        reg_b = self.tmp / "repo_b.keys.json"
+        lock_a = self.tmp / "repo_a.sis.lock"
+
+        # Register Alice in repo-a and repo-b with DIFFERENT project_id
+        _, alice_pub = generate_ed25519_keypair(
+            "alice", alice_key, registry_path=reg_a, project_id="org/repo-a", policy_version=1
+        )
+        reg_b.write_text(
+            json.dumps(
+                {
+                    "format_version": "0.3",
+                    "project_id": "org/repo-b",
+                    "policy_version": 1,
+                    "min_approvals": 1,
+                    "authorized_keys": [{"key_id": "alice", "public_key_hex": alice_pub, "role": "spec-owner"}],
+                    "revoked_keys": [],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        reg_a_hash = registry_canonical_hash(load_key_registry(reg_a))
+
+        approve_spec_file(
+            spec,
+            lock_a,
+            key_path=alice_key,
+            key_id="alice",
+            project_id="org/repo-a",
+            policy_version=1,
+            registry_hash=reg_a_hash,
+        )
+        # Valid against repo-a with expected trust root hash
+        res_ok = check_spec_approval(
+            spec, lock_a, keys_path=reg_a, expected_registry_hash=reg_a_hash
+        )
+        self.assertTrue(res_ok.approved, res_ok.errors)
+
+        # Attack 1: Cross-project replay (repo-a lockfile presented to repo-b) -> REJECTED!
+        res_replay = check_spec_approval(spec, lock_a, keys_path=reg_b)
+        self.assertFalse(res_replay.approved)
+
+        # Attack 2: Registry hash mismatch (e.g. attacker tampered registry) -> REJECTED!
+        res_bad_root = check_spec_approval(
+            spec, lock_a, keys_path=reg_a, expected_registry_hash="0" * 64
+        )
+        self.assertFalse(res_bad_root.approved)
+
+        # Attack 3: Key revocation immediately invalidates Alice's previously valid signature!
+        revoke_key(reg_a, key_id="alice", bump_policy_version=False)
+        res_revoked = check_spec_approval(spec, lock_a, keys_path=reg_a)
+        self.assertFalse(res_revoked.approved)
 
 
 if __name__ == "__main__":

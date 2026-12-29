@@ -21,7 +21,7 @@ Axiom organizes correctness around **four independent trust boundaries**:
 | **Layer 3: Mathematical Verification** | Does the implementation satisfy the spec? | Checked `i64` arithmetic VCs (`add`/`sub`/`mul`/`div`/`mod` overflow & div-by-zero), strict three-valued outcomes (`Verified`/`Refuted`/`Unknown`), Z3 vs. `cvc5` differential checking, and independent Alethe proof-certificate validation via **Carcara** (`ProofChecked` vs. `SolverVerified`). |
 | **Layer 4: Execution Integrity** | Does the compiled binary honor the IR? | Blood's origin-based ownership, explicit `needs { ... }` effect enforcement, contracted `std.sys.*` runtime trust boundaries, and Blood's LLVM backend (**currently a trusted component**, explicitly recorded as `"llvm_backend_unverified"` in `.proof.json`). |
 
-See [docs/AXIOM_SPEC_v0.2.md](docs/AXIOM_SPEC_v0.2.md) for the formal design document.
+See [docs/AXIOM_SPEC_v0.3.md](docs/AXIOM_SPEC_v0.3.md) for the normative specification (including the AST-to-VC semantics mapping and feature status matrix), [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for the explicit TCB & governance trust root, and [CONTRIBUTING.md](CONTRIBUTING.md) for contributor setup.
 
 ---
 
@@ -41,7 +41,10 @@ Axiom explicitly separates **artifact integrity**, **governance authentication**
 ```text
 axiom/
 ├── docs/
-│   └── AXIOM_SPEC_v0.2.md              # Technical specification
+│   ├── AXIOM_SPEC_v0.3.md              # Normative v0.3 specification & AST-to-VC semantics
+│   ├── THREAT_MODEL.md                 # Security threat model, key-registry trust root & TCB
+│   └── AXIOM_SPEC_v0.2.md              # Historical v0.2 design specification
+├── CONTRIBUTING.md                     # Contributor setup, tracks & soundness rules
 ├── compiler/
 │   └── axiom/                          # Native Blood compiler extension (namespace blood.axiom;)
 │       ├── ast.blood                   # AST nodes and error types
@@ -216,6 +219,22 @@ PYTHONPATH=prototype-py/src python -m axiom check-proof examples/math.spec.ax ex
 ```
 
 Set `"require_signed_approvals": true` to make Ed25519 signature verification against `--keys` mandatory on every `verify`, `build`, and `check-proof`.
+
+---
+
+## Supported Operating Systems & Troubleshooting
+
+| Platform | Blood+Axiom Native Compiler | Python Prototype (`Z3` + `cvc5` + `Ed25519`) | Carcara 1.2.0 (`ProofChecked`) |
+|---|---|---|---|
+| **Linux (x86-64)** | Native (tested in CI on `ubuntu-latest`) | Native | Pre-built Linux release binary (`carcara-linux`, SHA-256 verified in CI) |
+| **Windows 10/11** | Native PowerShell (`clang` + VS Build Tools) or WSL2 | Native PowerShell or WSL2 | Via `cargo install --locked carcara` or WSL2 |
+| **macOS** | Native (`xcode-select --install` + `z3`) | Native | Via `cargo install --locked carcara` |
+
+### Common Troubleshooting
+- **`clang.exe` not found (Windows):** Install LLVM (`winget install -e --id LLVM.LLVM`) + Visual Studio Build Tools (C++ workload & Windows SDK), then set `$env:BLOOD_CC = "C:\Program Files\LLVM\bin\clang.exe"`. To run pure Blood VM tests without Clang, pass `--engine vm`.
+- **`z3` not found on `PATH`:** Either install native `z3` (`apt install z3` / `brew install z3` / `winget install Microsoft.Z3`) or point Blood at a Python venv with `z3-solver` via `AXIOM_Z3_PY=/path/to/python`.
+- **`carcara` binary not found (`--certify`):** Download `carcara-linux` from `ufmg-smite/carcara` releases (Linux) or run `cargo install --locked carcara`, then ensure `carcara` is on `PATH` or set `AXIOM_CARCARA=/path/to/carcara`.
+- **`cvc5` import error:** Install `pip install cvc5 cryptography z3-solver` inside your active Python 3.11+ virtualenv.
 
 ---
 
