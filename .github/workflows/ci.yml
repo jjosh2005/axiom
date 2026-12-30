@@ -11,6 +11,8 @@ permissions:
 
 env:
   BLOOD_COMMIT: "5ce8e6972c17a5113bc293486fed8177785ccb75"
+  BLOOD_URL: "https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz"
+  BLOOD_SHA256: "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
   CARCARA_URL: "https://github.com/ufmg-smite/carcara/releases/download/carcara-1.2.0/carcara-linux"
   CARCARA_SHA256: "37fa4204911ea77c9a450fd4585cf9c434fc479b4b7cb572fae496102e6c9773"
 
@@ -109,10 +111,15 @@ jobs:
           clang --version
           z3 --version
 
-      - name: Install Blood toolchain
+      - name: Install pinned Blood v0.0.26 toolchain (SHA-256 verified)
         run: |
-          curl -fsSL https://blood-lang.org/install.sh | sh
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          mkdir -p /tmp/blood-toolchain
+          curl -fsSL "$BLOOD_URL" -o /tmp/blood.tar.gz
+          echo "$BLOOD_SHA256  /tmp/blood.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/blood.tar.gz -C /tmp/blood-toolchain
+          BLOOD_BIN_DIR=$(dirname "$(find /tmp/blood-toolchain -name blood -type f | head -n 1)")
+          echo "$BLOOD_BIN_DIR" >> "$GITHUB_PATH"
+          "$BLOOD_BIN_DIR/blood" --version
 
       - name: Fetch pinned anomalyco/blood and apply Axiom extension + driver patch
         run: |
