@@ -16,7 +16,7 @@ index 15aabde..131ea44 100644
              let (text, code) = provide { std.os.Libc } { blood.drive_core.toolchain_update_exec(check, offline) }
              render_command_output("update", text, code, cli_exit_is_non_error(inv.cmd, code), inv.format)
 diff --git a/compiler/drive/cli_parse.blood b/compiler/drive/cli_parse.blood
-index 0fb4030..0b938d5 100644
+index 0fb4030..0e132ef 100644
 --- a/compiler/drive/cli_parse.blood
 +++ b/compiler/drive/cli_parse.blood
 @@ -13,7 +13,7 @@ pub const DRIVE_DEFAULT_BRANCH: str = "main"
@@ -44,8 +44,8 @@ index 0fb4030..0b938d5 100644
 +    VerbSpec {
 +        kind: CommandVerb.Axiom,
 +        verb: "axiom",
-+        args_help: "init-config|keygen|approve|verify|build|refine|check-proof [ARGS...] [-o OUT] [--config FILE] [--lock FILE] [--keys FILE] [--key FILE] [--key-id ID] [--prev-spec FILE] [--proof FILE] [--approver NAME] [--entry FN] [--emit-blood FILE] [--id ID] [--out-key FILE] [--min-approvals N] [--allow-breaking] [--co-sign]",
-+        flags: "-o= --config= --lock= --keys= --key= --key-id= --prev-spec= --proof= --approver= --entry= --emit-blood= --id= --out-key= --min-approvals= --allow-breaking --co-sign",
++        args_help: "init-config|keygen|approve|verify|build|refine|check-proof [ARGS...] [-o OUT] [--config FILE] [--lock FILE] [--keys FILE] [--expected-registry-hash SHA256] [--key FILE] [--key-id ID] [--prev-spec FILE] [--proof FILE] [--approver NAME] [--entry FN] [--emit-blood FILE] [--id ID] [--out-key FILE] [--min-approvals N] [--allow-breaking] [--co-sign]",
++        flags: "-o= --config= --lock= --keys= --expected-registry-hash= --key= --key-id= --prev-spec= --proof= --approver= --entry= --emit-blood= --id= --out-key= --min-approvals= --allow-breaking --co-sign",
 +        store_policy: StorePolicy.NoStore,
 +        stage: blood.drive_core.ProfileStage.Check,
 +        identity: false,
@@ -65,7 +65,7 @@ index 0fb4030..0b938d5 100644
  }
  
  priv const CLI_BUILD_EMIT_IR_NEEDS_OUT: str = "--emit-ir writes an IR directory and requires -o DIR"
-@@ -543,6 +557,72 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) ->
+@@ -543,6 +557,76 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) ->
              Command.Show { names, mode, all: split.switches.contains("--all"), kind: callers_kind }
          }
          CommandVerb.Toolchain => Command.Toolchain { args: split.positionals.clone() }
@@ -103,6 +103,10 @@ index 0fb4030..0b938d5 100644
 +                ax_args.push("--keys")
 +                ax_args.push(v)
 +            }
++            if split.values.lookup("--expected-registry-hash") is Option.Some(v) {
++                ax_args.push("--expected-registry-hash")
++                ax_args.push(v)
++            }
 +            if split.values.lookup("--key") is Option.Some(v) {
 +                ax_args.push("--key")
 +                ax_args.push(v)
@@ -138,7 +142,7 @@ index 0fb4030..0b938d5 100644
          CommandVerb.Update => {
              if split.positionals.len() > 0u64 {
                  fail CliError.BadOperand { verb: verb.clone(), arg: split.positionals[0].clone(), want: "no positional arguments (use 'blood toolchain install <ver>' for a specific version)" }
-@@ -1244,7 +1324,7 @@ pub const HELP_GROUPS: [HelpGroup; 3] = [
+@@ -1244,7 +1328,7 @@ pub const HELP_GROUPS: [HelpGroup; 3] = [
          title: "Project & Packages",
          verbs: "new load pkg cache toolchain update lsp rewrite",
      },
@@ -147,7 +151,7 @@ index 0fb4030..0b938d5 100644
  ]
  
  /// What replaces a retired verb (`edit`, `status`, `forge`, `key`, `daemon`); `None` otherwise.
-@@ -1983,7 +2063,8 @@ pub fn parse_args(args: Vec<str>, default_db: str, default_format: blood.diag.Re
+@@ -1983,7 +2067,8 @@ pub fn parse_args(args: Vec<str>, default_db: str, default_format: blood.diag.Re
          | CommandVerb.Lsp
          | CommandVerb.Map
          | CommandVerb.Guide

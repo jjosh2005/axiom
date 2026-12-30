@@ -1,0 +1,10 @@
+# Version-pinned CI dependency lockfile for Axiom prototype-py & conformance parity gate.
+# Audited with `pip-audit --desc off` in GitHub Actions CI.
+bandit==1.9.4
+cryptography==51.0.1
+cvc5==1.5.0
+hypothesis==6.179.0
+mypy==2.5.0
+pip-audit==2.10.1
+ruff==0.17.8
+z3-solver==5.5.0.0

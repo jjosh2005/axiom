@@ -29,9 +29,10 @@ To keep claims strictly aligned with verified code, every language and verificat
 | Checked `i64` arithmetic (`+`, `-`, `*`, unary `-`, truncating `/` & `%`, `I64_MIN / -1`, `I64_MIN % -1`) | **Implemented** | Safety VCs checked before result use; verified against x86-64 Blood & reference interpreter |
 | Short-circuit boolean operators (`&&`, `||`, `=>`) with RHS safety VC guards | **Implemented** | Guarded RHS VCs in Blood & Python |
 | Inter-procedural contract composition (acyclic call graph) | **Implemented** | Callee preconditions checked; callee postconditions assumed; recursion & unimplemented callees rejected fail-closed |
-| Separate `.spec.ax` / `.impl.ax` + alpha-invariant AST Merkle SHA-256 | **Implemented** | Blood & Python; impl `ensures` banned |
-| Hashed `axiom.json` (`config_hash`) & `allow_effects` allowlist | **Implemented** | Blood (`config.blood`) + CLI + lockfile/proof binding |
-| Ed25519 signed `.sis.lock`, `m-of-n` `.sis.keys.json`, `project_id`, `policy_version`, `revoked_keys`, transactional `approve --prev-spec` | **Implemented** | Pure Blood (`std.crypto.ed25519`) & Python (`cryptography`), byte-identical signing payload |
+| Separate `.spec.ax` / `.impl.ax` + byte-identical alpha-invariant AST Merkle SHA-256 | **Implemented** | Byte-identical across Blood & Python; verified by `conformance/corpus.json` |
+| Hashed `axiom.json` (`config_hash`), `pinned_registry_hash` & `allow_effects` allowlist | **Implemented** | Blood (`config.blood`) + CLI `--expected-registry-hash` / `AXIOM_EXPECTED_REGISTRY_HASH` |
+| Ed25519 signed `.sis.lock`, mandatory `registry_hash`, `m-of-n` `.sis.keys.json`, `project_id`, `policy_version`, `revoked_keys`, transactional `approve --prev-spec` | **Implemented** | Pure Blood (`std.crypto.ed25519`) & Python (`cryptography`), byte-identical RFC 8032 signatures |
+| Shared Python ↔ Blood conformance corpus & grammar-based differential VC fuzzer | **Implemented** | `conformance/corpus.json` + `conformance/check_parity.py` + Hypothesis `test_grammar_differential.py` |
 | 5-dimension structured `RefinementResult` (`signature`, `precondition`, `postcondition`, `effects`, `frame`) | **Implemented** | Explicit `Refuted > Unknown > Verified` aggregation in Blood & Python |
 | Independent Alethe proof checking via `cvc5` + Carcara 1.2.0 (`ProofChecked`) | **Implemented (Python) / Planned (Blood CLI)** | Hole-free `valid` Carcara checks in CI with audited `axiom_core.rare`; Blood CLI emits honest `SolverVerified` |
 | Contracted `std.sys.*` OS/Network/Thread/Console bindings | **Implemented (Blood)** | External inputs modeled as unconstrained symbolic `i64`; recorded under `stdlib_trust_boundary:*` |
@@ -46,7 +47,7 @@ To keep claims strictly aligned with verified code, every language and verificat
 
 ## 3. Source-to-VC Operational Semantics Mapping
 
-Every implemented AST construct has a defined operational semantics (executable in [semantics.py](file:///C:/Users/Joshua%20Jerome/.gemini/antigravity/scratch/axiom-repo/prototype-py/src/axiom/semantics.py)) and a corresponding SMT-LIB2 translation:
+Every implemented AST construct has a defined operational semantics (executable in [semantics.py](../prototype-py/src/axiom/semantics.py)) and a corresponding SMT-LIB2 translation, differentially tested via Hypothesis grammar generation in [test_grammar_differential.py](../prototype-py/tests/test_grammar_differential.py):
 
 ### 3.1 Value Domain & Arithmetic
 - Every `i64` parameter $x$ carries the entry assumption $\text{I64\_MIN} \le x \le \text{I64\_MAX}$ where $\text{I64\_MIN} = -2^{63}$ and $\text{I64\_MAX} = 2^{63} - 1$.
@@ -109,11 +110,11 @@ Axiom keeps these three questions strictly separate:
 ```
 
 ### 5.2 Signed Approval Lockfile (`.sis.lock`)
-Every Ed25519 signature covers the exact UTF-8 byte sequence:
+Every Ed25519 signature covers the exact UTF-8 byte sequence (byte-identical between Python and native Blood):
 ```text
-axiom-sis-v0.3|proj=<project_id>|pol=<policy_version>|fn=<name>|ver=<version>|spec=<spec_merkle_hash>|cfg=<config_hash>|key=<key_id>|breaking=<true|false>
+axiom-sis-v0.3|proj=<project_id>|pol=<policy_version>|reg=<registry_hash>|fn=<name>|ver=<version>|spec=<spec_merkle_hash>|cfg=<config_hash>|key=<key_id>|breaking=<true|false>
 ```
-Verification requires $\ge \text{min\_approvals}$ distinct, non-revoked `key_id`s from `.sis.keys.json`, matching `project_id`, `policy_version`, `registry_hash` (when recorded), `config_hash`, function `version`, and `spec_merkle_hash`.
+Verification in signed mode **mandates** a non-empty `registry_hash` in `.sis.lock` matching `registry_canonical_hash(.sis.keys.json)`, $\ge \text{min\_approvals}$ distinct, non-revoked `key_id`s from `.sis.keys.json`, matching `project_id`, `policy_version`, `config_hash`, function `version`, and `spec_merkle_hash`. When `--expected-registry-hash`, `AXIOM_EXPECTED_REGISTRY_HASH`, or `axiom.json`'s `pinned_registry_hash` is set, the registry's canonical hash must match that external trust root exactly (failing closed otherwise).
 
 ### 5.3 Proof Artifact Manifest (`.proof.json`)
 `overall_status` is strictly one of:

@@ -68,31 +68,31 @@ def _collect_callees(expr: Expr, out: set[str]) -> None:
         _collect_callees(expr.else_expr, out)
 
 
-def _canon_expr(expr: Expr, var_map: dict[str, str]) -> Any:
+def _canon_expr(expr: Expr, var_map: dict[str, str]) -> str:
     if isinstance(expr, IntLit):
-        return ["int", expr.value]
+        return f"(int {expr.value})"
     if isinstance(expr, BoolLit):
-        return ["bool", expr.value]
+        return "(bool true)" if expr.value else "(bool false)"
     if isinstance(expr, Var):
-        return ["var", var_map.get(expr.name, expr.name)]
+        return f"(var {var_map.get(expr.name, expr.name)})"
     if isinstance(expr, UnaryOp):
-        return ["unary", expr.op, _canon_expr(expr.operand, var_map)]
+        return f"(un {expr.op} {_canon_expr(expr.operand, var_map)})"
     if isinstance(expr, BinaryOp):
-        return ["bin", expr.op, _canon_expr(expr.left, var_map), _canon_expr(expr.right, var_map)]
+        return f"(bin {expr.op} {_canon_expr(expr.left, var_map)} {_canon_expr(expr.right, var_map)})"
     if isinstance(expr, IfExpr):
-        return [
-            "if_expr",
-            _canon_expr(expr.cond, var_map),
-            _canon_expr(expr.then_expr, var_map),
-            _canon_expr(expr.else_expr, var_map),
-        ]
+        return (
+            f"(if {_canon_expr(expr.cond, var_map)} "
+            f"{_canon_expr(expr.then_expr, var_map)} "
+            f"{_canon_expr(expr.else_expr, var_map)})"
+        )
     if isinstance(expr, CallExpr):
-        return ["call", expr.callee, [_canon_expr(a, var_map) for a in expr.args]]
+        args_s = " ".join(_canon_expr(a, var_map) for a in expr.args)
+        return f"(call {expr.callee} {args_s})"
     raise ValueError(f"Unsupported expr in canonicalizer: {type(expr).__name__}")
 
 
-def _canon_stmts(stmts: tuple[Stmt, ...], var_map: dict[str, str], local_counter: list[int]) -> Any:
-    out = []
+def _canon_stmts(stmts: tuple[Stmt, ...], var_map: dict[str, str], local_counter: list[int]) -> str:
+    parts: list[str] = []
     local_map = dict(var_map)
     for stmt in stmts:
         if isinstance(stmt, LetStmt):
@@ -100,19 +100,18 @@ def _canon_stmts(stmts: tuple[Stmt, ...], var_map: dict[str, str], local_counter
             local_name = f"$l{local_counter[0]}"
             local_counter[0] += 1
             local_map[stmt.name] = local_name
-            out.append(["let", local_name, stmt.type_name, val_c])
+            tstr = stmt.type_name if stmt.type_name is not None else "_"
+            parts.append(f"(let {local_name} {tstr} {val_c})")
         elif isinstance(stmt, IfStmt):
-            out.append([
-                "if",
-                _canon_expr(stmt.cond, local_map),
-                _canon_stmts(stmt.then_body, local_map, local_counter),
-                _canon_stmts(stmt.else_body, local_map, local_counter),
-            ])
+            cc = _canon_expr(stmt.cond, local_map)
+            tc = _canon_stmts(stmt.then_body, local_map, local_counter)
+            ec = _canon_stmts(stmt.else_body, local_map, local_counter)
+            parts.append(f"(if {cc} [{tc}] [{ec}])")
         elif isinstance(stmt, ReturnStmt):
-            out.append(["return", _canon_expr(stmt.value, local_map)])
+            parts.append(f"(ret {_canon_expr(stmt.value, local_map)})")
         else:
             raise ValueError(f"Unsupported stmt in canonicalizer: {type(stmt).__name__}")
-    return out
+    return ";".join(parts)
 
 
 def spec_merkle_hash(
@@ -122,13 +121,15 @@ def spec_merkle_hash(
 ) -> str:
     """Computes a canonical AST Merkle SHA-256 hash for a function specification.
 
-    Immune to comments, whitespace, and parameter alpha-renaming; sensitive to
-    any change in types, effects, modifies frame, contracts, or transitive callees.
+    Byte-identical to native Blood `blood.axiom.spec_merkle_hash`: immune to
+    comments, whitespace, and parameter alpha-renaming; sensitive to any change
+    in types, effects, modifies frame, contracts, or transitive callees.
     """
     visiting = set(_visiting) if _visiting else set()
     visiting.add(fn_spec.name)
 
     var_map = {p.name: f"$p{i}" for i, p in enumerate(fn_spec.params)}
+    param_parts = [f"{p.type_name}:{'mut' if p.mutable else 'imm'}" for p in fn_spec.params]
     ens_map = dict(var_map)
     ens_map["result"] = "$result"
 
@@ -138,42 +139,45 @@ def spec_merkle_hash(
     for e in fn_spec.ensures:
         _collect_callees(e, callees)
 
-    dep_hashes: dict[str, str] = {}
+    dep_parts: list[str] = []
     for callee in sorted(callees):
         if callee in all_specs and callee not in visiting:
-            dep_hashes[callee] = spec_merkle_hash(all_specs[callee], all_specs, visiting)
+            dh = spec_merkle_hash(all_specs[callee], all_specs, visiting)
+            dep_parts.append(f"{callee}={dh}")
 
-    canonical_obj = {
-        "name": fn_spec.name,
-        "params": [[p.type_name, p.mutable] for p in fn_spec.params],
-        "ret_type": fn_spec.ret_type,
-        "effects": sorted(set(fn_spec.effects)),
-        "modifies": sorted(var_map.get(m, m) for m in fn_spec.modifies),
-        "requires": [_canon_expr(r, var_map) for r in fn_spec.requires],
-        "ensures": [_canon_expr(e, ens_map) for e in fn_spec.ensures],
-        "deps": dep_hashes,
-    }
-    payload = json.dumps(canonical_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
+    eff_parts = sorted(set(fn_spec.effects))
+    mod_parts = sorted({var_map.get(m, m) for m in fn_spec.modifies})
+    req_parts = [_canon_expr(r, var_map) for r in fn_spec.requires]
+    ens_parts = [_canon_expr(e, ens_map) for e in fn_spec.ensures]
+
+    canonical = (
+        f"fn={fn_spec.name}|params={','.join(param_parts)}|ret={fn_spec.ret_type}"
+        f"|eff={','.join(eff_parts)}|mod={','.join(mod_parts)}"
+        f"|req={';'.join(req_parts)}|ens={';'.join(ens_parts)}|deps={','.join(dep_parts)}"
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def impl_canonical_hash(fn_impl: FnImpl) -> str:
-    """Computes a canonical AST SHA-256 hash for a function implementation."""
+    """Computes a canonical AST SHA-256 hash for a function implementation.
+
+    Byte-identical to native Blood `blood.axiom.impl_canonical_hash`.
+    """
     var_map = {p.name: f"$p{i}" for i, p in enumerate(fn_impl.params)}
+    param_parts = [f"{p.type_name}:{'mut' if p.mutable else 'imm'}" for p in fn_impl.params]
     ens_map = dict(var_map)
     ens_map["result"] = "$result"
-    canonical_obj = {
-        "name": fn_impl.name,
-        "params": [[p.type_name, p.mutable] for p in fn_impl.params],
-        "ret_type": fn_impl.ret_type,
-        "effects": sorted(set(fn_impl.effects)),
-        "modifies": sorted(var_map.get(m, m) for m in fn_impl.modifies),
-        "requires": [_canon_expr(r, var_map) for r in fn_impl.requires],
-        "ensures": [_canon_expr(e, ens_map) for e in fn_impl.ensures],
-        "body": _canon_stmts(fn_impl.body, var_map, [0]),
-    }
-    payload = json.dumps(canonical_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
+    eff_parts = sorted(set(fn_impl.effects))
+    req_parts = [_canon_expr(r, var_map) for r in fn_impl.requires]
+    ens_parts = [_canon_expr(e, ens_map) for e in fn_impl.ensures]
+    body_canon = _canon_stmts(fn_impl.body, var_map, [0])
+
+    canonical = (
+        f"impl={fn_impl.name}|params={','.join(param_parts)}|ret={fn_impl.ret_type}"
+        f"|eff={','.join(eff_parts)}|req={';'.join(req_parts)}|ens={';'.join(ens_parts)}"
+        f"|body={body_canon}"
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 # --- Approval Lockfile (.sis.lock) ---
@@ -192,6 +196,7 @@ def approve_spec_file(
     *,
     key_path: Path | None = None,
     key_id: str | None = None,
+    keys_path: Path | None = None,
     config_hash: str = "",
     prev_spec: SpecFile | None = None,
     allow_breaking: bool = False,
@@ -202,11 +207,17 @@ def approve_spec_file(
 ) -> dict[str, Any]:
     """Writes or co-signs a .sis.lock approval registry for all functions in spec_file.
 
-    When `prev_spec` is provided, automatically enforces behavioural refinement (`S' <= S`)
-    unless `allow_breaking=True` is explicitly set (and cryptographically bound into the
-    Ed25519 signature when `key_path` is provided).
+    When `keys_path` is provided, binds `project_id`, `policy_version`, and
+    `registry_canonical_hash` directly from `.sis.keys.json` into both the lockfile
+    and the Ed25519 signature payload.
     """
     all_specs = {fn.name: fn for fn in spec_file.functions}
+
+    if keys_path is not None:
+        reg = load_key_registry(keys_path)
+        project_id = reg.project_id
+        policy_version = reg.policy_version
+        registry_hash = registry_canonical_hash(reg)
 
     # Transactional refinement gate when updating an existing specification
     if prev_spec is not None and not allow_breaking:
@@ -236,6 +247,7 @@ def approve_spec_file(
         if (
             existing_data.get("project_id", "default") == project_id
             and int(existing_data.get("policy_version", 1)) == policy_version
+            and str(existing_data.get("registry_hash", "")) == registry_hash
         ):
             existing_fns = existing_data.get("functions", {})
 
@@ -274,6 +286,7 @@ def approve_spec_file(
                 breaking_change=allow_breaking,
                 project_id=project_id,
                 policy_version=policy_version,
+                registry_hash=registry_hash,
             )
             sigs.append({"key_id": signer_id, "signature_hex": sig_hex})
         lock_data["functions"][fn.name] = {
@@ -322,6 +335,12 @@ def check_spec_approval(
 
     registry = None
     reg_hash = ""
+    if expected_registry_hash and keys_path is None:
+        return ApprovalCheckResult(
+            approved=False,
+            authenticated=False,
+            errors=["expected_registry_hash specified, but no trusted key registry (--keys) was provided."],
+        )
     if keys_path is not None:
         try:
             registry = load_key_registry(keys_path)
@@ -331,12 +350,18 @@ def check_spec_approval(
         if expected_registry_hash and reg_hash != expected_registry_hash:
             errors.append(
                 f"Trusted key registry hash mismatch: expected {expected_registry_hash[:12]}..., "
-                f"got {reg_hash[:12]}... (possible registry tampering)."
+                f"got {reg_hash[:12]}... (possible registry substitution or tampering)."
             )
-        lock_reg_hash = str(lock_data.get("registry_hash", ""))
-        if lock_reg_hash and lock_reg_hash != reg_hash:
+        lock_reg_hash = str(lock_data.get("registry_hash", "")).strip()
+        if not lock_reg_hash:
             errors.append(
-                "Lockfile registry_hash does not match current trusted key registry (re-approval required)."
+                "Missing or empty registry_hash in approval lockfile "
+                "(signed approvals require mandatory key-registry fingerprint binding)."
+            )
+        elif lock_reg_hash != reg_hash:
+            errors.append(
+                f"Lockfile registry_hash ({lock_reg_hash[:12]}...) does not match current trusted "
+                f"key registry ({reg_hash[:12]}...); re-approval required."
             )
         lock_proj = str(lock_data.get("project_id", "default"))
         if lock_proj != registry.project_id:
@@ -400,6 +425,7 @@ def check_spec_approval(
                         breaking_change=breaking,
                         project_id=registry.project_id,
                         policy_version=registry.policy_version,
+                        registry_hash=reg_hash,
                     ):
                         valid_signers.add(kid)
             if len(valid_signers) < registry.min_approvals:
@@ -791,16 +817,18 @@ def validate_proof_artifact(
     keys_path: Path | None = None,
     config_hash: str = "",
     require_proof_checked: bool = False,
+    expected_registry_hash: str = "",
 ) -> ProofValidationResult:
     """Validates a .proof.json provenance manifest (tamper, approval, signatures, and freshness)."""
     errors: list[str] = []
 
-    # 1. Check SIS approval lockfile (and Ed25519 signatures when keys_path is provided)
+    # 1. Check SIS approval lockfile (and Ed25519 signatures + registry trust root when keys_path is provided)
     approval = check_spec_approval(
         spec_file,
         lock_path,
         keys_path=keys_path,
         config_hash=config_hash,
+        expected_registry_hash=expected_registry_hash,
     )
     if not approval.approved:
         errors.extend(approval.errors)

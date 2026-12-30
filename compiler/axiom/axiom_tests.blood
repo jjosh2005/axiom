@@ -539,40 +539,57 @@ spec fn inc(x: i64) -> i64
         let impl_f = parse_impl("fn inc(x: i64) -> i64 { return x + 1 }")?
 
         // 1. Generate 2 authorized Ed25519 keys (2-of-2 policy) + 1 unauthorized rogue key
-        let _ = generate_ed25519_keypair("alice", "alice.key", "team.keys.json", "spec-owner", 2u64)?
-        let _ = generate_ed25519_keypair("bob", "bob.key", "team.keys.json", "reviewer", 2u64)?
-        let _ = generate_ed25519_keypair("rogue", "rogue.key", "", "attacker", 1u64)?
+        let _ = generate_ed25519_keypair("alice.key", "team.keys.json", KeyRegOptions { key_id: "alice", role: "spec-owner", min_approvals: 2u64 })?
+        let _ = generate_ed25519_keypair("bob.key", "team.keys.json", KeyRegOptions { key_id: "bob", role: "reviewer", min_approvals: 2u64 })?
+        let _ = generate_ed25519_keypair("rogue.key", "", KeyRegOptions { key_id: "rogue", role: "attacker", min_approvals: 1u64 })?
 
         // Unsigned lockfile MUST fail Ed25519 governance check
         let _ = approve_spec_file_governed(spec_v1, "inc.lock", cfg, ApproveOptions { approver: "alice" })?
-        assert !check_spec_approval_governed(spec_v1, "inc.lock", "team.keys.json", cfg)?.approved
+        assert !check_spec_approval_governed(spec_v1, "inc.lock", "team.keys.json", cfg, "")?.approved
 
         // Rogue key claiming key_id="alice" MUST fail
         let _ = approve_spec_file_governed(spec_v1, "inc.lock", cfg, ApproveOptions {
             approver: "alice",
             key_path: "rogue.key",
             key_id: "alice",
+            keys_path: "team.keys.json",
         })?
-        assert !check_spec_approval_governed(spec_v1, "inc.lock", "team.keys.json", cfg)?.approved
+        assert !check_spec_approval_governed(spec_v1, "inc.lock", "team.keys.json", cfg, "")?.approved
+
+        // Signed lockfile WITHOUT registry_hash (omitted keys_path) MUST fail in signed mode!
+        let _ = approve_spec_file_governed(spec_v1, "noreg.lock", cfg, ApproveOptions {
+            approver: "alice",
+            key_path: "alice.key",
+            key_id: "alice",
+        })?
+        assert !check_spec_approval_governed(spec_v1, "noreg.lock", "team.keys.json", cfg, "")?.approved
 
         // 1-of-2 (Alice only) MUST fail 2-of-2 threshold
         let _ = approve_spec_file_governed(spec_v1, "inc.lock", cfg, ApproveOptions {
             approver: "alice",
             key_path: "alice.key",
             key_id: "alice",
+            keys_path: "team.keys.json",
         })?
-        assert !check_spec_approval_governed(spec_v1, "inc.lock", "team.keys.json", cfg)?.approved
+        assert !check_spec_approval_governed(spec_v1, "inc.lock", "team.keys.json", cfg, "")?.approved
 
         // 2-of-2 (Bob co-signs) MUST pass and set authenticated=true
         let _ = approve_spec_file_governed(spec_v1, "inc.lock", cfg, ApproveOptions {
             approver: "bob",
             key_path: "bob.key",
             key_id: "bob",
+            keys_path: "team.keys.json",
             co_sign: true,
         })?
-        let ap_ok = check_spec_approval_governed(spec_v1, "inc.lock", "team.keys.json", cfg)?
+        let team_hash = registry_canonical_hash(load_key_registry("team.keys.json")?)
+        let ap_ok = check_spec_approval_governed(spec_v1, "inc.lock", "team.keys.json", cfg, team_hash)?
         assert ap_ok.approved
         assert ap_ok.authenticated
+
+        // Mismatched external trust-root hash MUST fail even with valid signatures!
+        assert !check_spec_approval_governed(spec_v1, "inc.lock", "team.keys.json", cfg, "0000000000000000000000000000000000000000000000000000000000000000")?.approved
+        // External trust-root hash without keys_path MUST fail closed!
+        assert !check_spec_approval_governed(spec_v1, "inc.lock", "", cfg, team_hash)?.approved
 
         // Transactional refinement gate blocks weakened spec unless allow_breaking=true
         std.sys.write_text("inc_v1.spec.ax", "spec fn inc(x: i64) -> i64 version \"1.0\" requires { x < i64::MAX } ensures { result == x + 1 }\n")?
@@ -580,6 +597,7 @@ spec fn inc(x: i64) -> i64
             approver: "alice",
             key_path: "alice.key",
             key_id: "alice",
+            keys_path: "team.keys.json",
             prev_spec_path: "inc_v1.spec.ax",
         }) {
             .Ok(_) => false
@@ -601,27 +619,73 @@ spec fn inc(x: i64) -> i64
         assert m.body.overall_status == "SolverVerified"
         assert m.body.authenticated_approval
         assert !m.body.proof_checked
-        let val = validate_proof_artifact_governed(spec_v1, impl_f, "inc.lock", "inc.proof.json", "team.keys.json", cfg)?
+        let val = validate_proof_artifact_governed(spec_v1, impl_f, "inc.lock", "inc.proof.json", "team.keys.json", cfg, team_hash)?
         assert val.valid
         assert val.authenticated_approval
 
-        // Cross-project replay attack: lockfile signed for project "org/a" rejected under "org/b"
-        let pub_a = generate_ed25519_keypair_scoped("alice", "a.key", "reg_a.json", "spec-owner", 1u64, "org/a", 1u64)?
-        let _ = register_public_key("reg_b.json", "alice", pub_a, "spec-owner", 1u64, "org/b", 1u64)?
-        let reg_a = load_key_registry("reg_a.json")?
+        // Cross-project replay attack & stale/substituted registry attack
+        let pub_a = generate_ed25519_keypair("a.key", "reg_a.json", KeyRegOptions { key_id: "alice", role: "spec-owner", min_approvals: 1u64, project_id: "org/a", policy_version: 1u64 })?
+        let _ = register_public_key("reg_b.json", pub_a, KeyRegOptions { key_id: "alice", role: "spec-owner", min_approvals: 1u64, project_id: "org/b", policy_version: 1u64 })?
+        let reg_a_hash = registry_canonical_hash(load_key_registry("reg_a.json")?)
         let _ = approve_spec_file_governed(spec_v1, "proj_a.lock", cfg, ApproveOptions {
             approver: "alice",
             key_path: "a.key",
             key_id: "alice",
-            project_id: "org/a",
-            policy_version: 1u64,
-            registry_hash: registry_canonical_hash(reg_a),
+            keys_path: "reg_a.json",
         })?
-        assert check_spec_approval_governed(spec_v1, "proj_a.lock", "reg_a.json", cfg)?.approved
-        assert !check_spec_approval_governed(spec_v1, "proj_a.lock", "reg_b.json", cfg)?.approved
+        assert check_spec_approval_governed(spec_v1, "proj_a.lock", "reg_a.json", cfg, reg_a_hash)?.approved
+        assert !check_spec_approval_governed(spec_v1, "proj_a.lock", "reg_b.json", cfg, "")?.approved
 
-        // Key revocation immediately invalidates Alice's signature
+        // Pinned trust root in axiom.json catches substituted rogue registry + re-signed lockfile!
+        let pinned_cfg = AxiomConfig { pinned_registry_hash: reg_a_hash.clone() }
+        let _ = approve_spec_file_governed(spec_v1, "rogue_sub.lock", pinned_cfg, ApproveOptions {
+            approver: "rogue",
+            key_path: "rogue.key",
+            key_id: "rogue",
+            keys_path: "reg_b.json",
+        })?
+        assert !check_spec_approval_governed(spec_v1, "rogue_sub.lock", "reg_b.json", pinned_cfg, "")?.approved
+
+        // Key revocation immediately invalidates Alice's signature AND changes registry_hash
         let _ = revoke_key_in_registry("reg_a.json", "alice", false)?
-        assert !check_spec_approval_governed(spec_v1, "proj_a.lock", "reg_a.json", cfg)?.approved
+        assert !check_spec_approval_governed(spec_v1, "proj_a.lock", "reg_a.json", cfg, "")?.approved
+
+        // Cross-language conformance vector: byte-identical spec/impl/registry hashes & RFC 8032 Ed25519 signature with Python!
+        let vec_spec = parse_spec("spec fn inc(x: i64) -> i64 version \"1.0\" requires { x < i64::MAX } ensures { result == x + 1 }")?
+        let vec_impl = parse_impl("fn inc(x: i64) -> i64 { return x + 1; }")?
+        let vec_all = check_spec_file(vec_spec)?
+        let vec_sh = spec_merkle_hash(vec_spec.functions[0].clone(), vec_all)
+        let vec_ih = impl_canonical_hash(vec_impl.functions[0].clone())
+        assert vec_sh == "0364f6a46feac1bc3a1d49814cde0e27648a70550467ef270a16cd8eb7e3c1df"
+        assert vec_ih == "c1d428dfd351a49e0e2fd30e0f7676a4f0ae11f35a82aa12b93363486bf1749a"
+        let vec_reg = KeyRegistry {
+            format_version: "0.3",
+            project_id: "org/conformance",
+            policy_version: 2u64,
+            min_approvals: 1u64,
+            authorized_keys: [AuthorizedKey {
+                key_id: "alice",
+                public_key_hex: "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+                role: "spec-owner",
+            }],
+            revoked_keys: [],
+        }
+        let vec_rh = registry_canonical_hash(vec_reg)
+        assert vec_rh == "c35395d3e2e43c3d46a340ea167d6c4ae5f702c2b46c485643379cdab31616d6"
+        let vec_sig = sign_approval_entry(
+            "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+            ApprovalPayloadInput {
+                project_id: "org/conformance",
+                policy_version: 2u64,
+                registry_hash: vec_rh.clone(),
+                fn_name: "inc",
+                version: "1.0",
+                spec_hash: vec_sh.clone(),
+                config_hash: "",
+                key_id: "alice",
+                breaking_change: false,
+            },
+        )?
+        assert vec_sig == "1bd7aaf74dccd4cb8bdad5936fbdaf45f9f47d6bf49777b56e46d0841d73437ade6e14e331d406ba28525e042a5128479e1b6ccbf2b80cf749f574fc34a7ca0e"
     }
 }

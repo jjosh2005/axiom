@@ -34,16 +34,18 @@ Ed25519 signature verification is only as strong as the trust root that defines 
 ### Bootstrapping & Pinning the Trust Root
 - Generate each reviewer's Ed25519 keypair offline (`keygen`) and store private seeds outside Git (mode `0600`).
 - Commit `.sis.keys.json` under strict repository branch protection requiring independent code-owner review (separate from implementation authors).
-- Pin the canonical SHA-256 fingerprint (`registry_canonical_hash`, printed by `keygen` and `revoke-key`) in protected CI configuration or external policy (`expected_registry_hash`), so an attacker with write access to a feature branch cannot silently lower `min_approvals` or inject a rogue key into `.sis.keys.json`.
+- Pin the canonical SHA-256 fingerprint (`registry_canonical_hash`, printed by `keygen` and `revoke-key`) in protected CI configuration (`--expected-registry-hash` or `AXIOM_EXPECTED_REGISTRY_HASH`) or `axiom.json` (`pinned_registry_hash`), so an attacker with write access to a feature branch cannot silently substitute `.sis.keys.json`, lower `min_approvals`, or inject a rogue key.
+- Signed approval verification **fails closed** if `registry_hash` is missing, empty, or stale in `.sis.lock`, or if an external trust-root hash is specified without `--keys`.
 
-### Anti-Replay Context Binding
-Every Ed25519 signature signs the domain-separated payload:
+### Anti-Replay & Trust-Root Context Binding
+Every Ed25519 signature signs the domain-separated payload (enforced byte-for-byte across Python and native Blood by `conformance/check_parity.py`):
 ```text
-axiom-sis-v0.3|proj=<project_id>|pol=<policy_version>|fn=<name>|ver=<version>|spec=<spec_merkle_hash>|cfg=<config_hash>|key=<key_id>|breaking=<true|false>
+axiom-sis-v0.3|proj=<project_id>|pol=<policy_version>|reg=<registry_hash>|fn=<name>|ver=<version>|spec=<spec_merkle_hash>|cfg=<config_hash>|key=<key_id>|breaking=<true|false>
 ```
 This binds every signature to:
 - Repository/project identity (`project_id`) — blocks cross-project replay.
 - Governance epoch (`policy_version`) — blocks replay across policy rotations.
+- Key-registry fingerprint (`registry_hash`) — cryptographically binds approvals to the exact trusted key set, roles, revocations, and `min_approvals` threshold.
 - Function name, version, canonical spec Merkle hash, config hash, signer `key_id`, and `breaking_change` flag.
 
 ### Key Addition, Revocation, Rotation & Compromise Recovery
@@ -65,6 +67,7 @@ This binds every signature to:
 | **Replay / threshold bypass** | Replays a signature from Repo A to Repo B, duplicates 1 signer twice for 2-of-2, or uses a revoked key | `project_id`, `policy_version`, distinct-signer `Set`, `revoked_keys`, and `registry_hash` checks | Tested in `test_governance_v03.py` and `axiom_tests.blood` |
 | **Buggy / malicious SMT solver** | Solver falsely reports `unsat` on a bad VC | Dual-solver Z3 vs. `cvc5` differential suite + hole-free Carcara 1.2.0 `ProofChecked` checking | Mitigated when `--certify` + `--require-proof-checked` used |
 | **Adversarial parser / SMT inputs** | Deep nesting DoS, out-of-range literals, SMT-LIB2 keyword parameter names | Explicit depth caps, checked `i64` parsing, `ax_v_<name>` SMT namespacing, Hypothesis + Blood `--fuzz` | Tested continuously in CI |
-| **Compromised build host / LLVM / OS** | Backdoored `clang`, LLVM miscompilation, compromised runner | Pinned Blood commit SHA + Carcara SHA-256 verification; `"llvm_backend_unverified"` recorded explicitly | **Out of scope** for v0.3 (requires verified lowering & reproducible/isolated build infra) |
+| **Python vs. Blood semantic divergence** | One implementation accepts an invalid program or computes a different hash/signature | Mandatory CI shared conformance corpus (`conformance/corpus.json` + `conformance/check_parity.py`) verifying parser, VIR, VCs, refinement, consistency, canonical hashes, and RFC 8032 Ed25519 signatures | Enforced on every push/PR |
+| **Compromised build host / LLVM / OS** | Backdoored `clang`, LLVM miscompilation, compromised runner | Pinned Blood commit SHA, SHA-pinned GitHub Actions, pinned `requirements-ci.txt`, Carcara SHA-256 verification; `"llvm_backend_unverified"` recorded explicitly | **Out of scope** for v0.3 (requires verified lowering & reproducible/isolated build infra) |
 | **Compromised reviewer private keys (all $m$ keys)** | Attacker steals $\ge m$ authorized Ed25519 seeds | `m-of-n` threshold governance + revocation (`revoke-key --bump-policy`) | **Out of scope** once quorum is compromised |
 | **Inadequate initial requirements** | Reviewers sign a consistent but under-specified contract | Distinction between consistency, refinement, and adequacy documented explicitly | **Out of scope** for automated theorem proving; requires human/model review |

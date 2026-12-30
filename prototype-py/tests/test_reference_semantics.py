@@ -13,6 +13,7 @@ from __future__ import annotations
 import sys
 import unittest
 from pathlib import Path
+from typing import ClassVar
 
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -20,6 +21,7 @@ from hypothesis import strategies as st
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from axiom.ast_nodes import FnImpl, FnSpec
 from axiom.parser import I64_MAX, I64_MIN, parse_impl, parse_spec
 from axiom.semantics import (
     RuntimeTrap,
@@ -38,9 +40,8 @@ I64_STRATEGY = st.one_of(
 
 
 class TestSourceToVCSoundnessAudit(unittest.TestCase):
-    _verified_once = False
-    _specs_cache: dict[str, object] = {}
-    _impl_cache: dict[str, object] = {}
+    _specs: ClassVar[dict[str, FnSpec]] = {}
+    _impl_map: ClassVar[dict[str, FnImpl]] = {}
 
     @classmethod
     def setUpClass(cls) -> None:

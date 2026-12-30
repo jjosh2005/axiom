@@ -1,0 +1,210 @@
+{
+  "schema_version": "0.3.2",
+  "description": "Shared Python <-> Native Blood semantic parity conformance corpus for Axiom.",
+  "parser": [
+    {
+      "id": "parse_valid_i64_min_literal",
+      "kind": "impl",
+      "source": "fn min_val() -> i64 { return -9223372036854775808; }",
+      "expect_ok": true
+    },
+    {
+      "id": "parse_reject_i64_overflow_literal",
+      "kind": "impl",
+      "source": "fn too_big() -> i64 { return 9223372036854775808; }",
+      "expect_ok": false
+    },
+    {
+      "id": "parse_valid_spec_with_effects_and_modifies",
+      "kind": "spec",
+      "source": "spec fn step(mut x: i64) -> i64 version \"1.2\" needs { Clock } modifies { x } requires { x < i64::MAX } ensures { result == x + 1 }",
+      "expect_ok": true
+    },
+    {
+      "id": "parse_reject_unterminated_brace",
+      "kind": "impl",
+      "source": "fn broken(x: i64) -> i64 { return x;",
+      "expect_ok": false
+    },
+    {
+      "id": "parse_reject_deep_nesting_dos",
+      "kind": "impl",
+      "source": "fn deep(x: i64) -> i64 { return ((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((x)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))); }",
+      "expect_ok": false
+    }
+  ],
+  "vir": [
+    {
+      "id": "vir_reject_effect_violation",
+      "spec": "spec fn pure_fn(x: i64) -> i64 ensures { result == x }",
+      "impl": "fn pure_fn(x: i64) -> i64 needs { Network } { return x; }",
+      "expect_ok": false
+    },
+    {
+      "id": "vir_reject_duplicate_param",
+      "spec": "spec fn dup(x: i64, x: i64) -> i64 ensures { result == x }",
+      "impl": "fn dup(x: i64, x: i64) -> i64 { return x; }",
+      "expect_ok": false
+    },
+    {
+      "id": "vir_reject_result_param_name",
+      "spec": "spec fn bad(result: i64) -> i64 ensures { result == 0 }",
+      "impl": "fn bad(result: i64) -> i64 { return 0; }",
+      "expect_ok": false
+    },
+    {
+      "id": "vir_reject_impl_redefines_ensures",
+      "spec": "spec fn inc(x: i64) -> i64 requires { x < i64::MAX } ensures { result == x + 1 }",
+      "impl": "fn inc(x: i64) -> i64 ensures { true } { return x + 1; }",
+      "expect_ok": false
+    },
+    {
+      "id": "vir_reject_direct_recursion",
+      "spec": "spec fn lie(x: i64) -> i64 ensures { result == 42 }",
+      "impl": "fn lie(x: i64) -> i64 { return lie(x); }",
+      "expect_ok": false
+    },
+    {
+      "id": "vir_reject_mutual_recursion",
+      "spec": "spec fn ping(x: i64) -> i64 ensures { result == 1 }\nspec fn pong(x: i64) -> i64 ensures { result == 1 }",
+      "impl": "fn ping(x: i64) -> i64 { return pong(x); }\nfn pong(x: i64) -> i64 { return ping(x); }",
+      "expect_ok": false
+    },
+    {
+      "id": "vir_reject_unimplemented_callee",
+      "spec": "spec fn oracle(x: i64) -> i64 ensures { result == 99 }\nspec fn caller(x: i64) -> i64 ensures { result == 99 }",
+      "impl": "fn caller(x: i64) -> i64 { return oracle(x); }",
+      "expect_ok": false
+    }
+  ],
+  "verify": [
+    {
+      "id": "verify_ok_increment",
+      "spec": "spec fn inc(x: i64) -> i64 requires { x < i64::MAX } ensures { result == x + 1 }",
+      "impl": "fn inc(x: i64) -> i64 { return x + 1; }",
+      "expect_status": "Verified"
+    },
+    {
+      "id": "verify_refute_add_overflow",
+      "spec": "spec fn inc(x: i64) -> i64 ensures { result == x + 1 }",
+      "impl": "fn inc(x: i64) -> i64 { return x + 1; }",
+      "expect_status": "Refuted"
+    },
+    {
+      "id": "verify_ok_trunc_neg_div_mod",
+      "spec": "spec fn neg_dm() -> i64 ensures { result == -4 }",
+      "impl": "fn neg_dm() -> i64 { let q = -7 / 2; let r = -7 % 2; return q + r; }",
+      "expect_status": "Verified"
+    },
+    {
+      "id": "verify_refute_euclid_div",
+      "spec": "spec fn neg_div() -> i64 ensures { result == -4 }",
+      "impl": "fn neg_div() -> i64 { return -7 / 2; }",
+      "expect_status": "Refuted"
+    },
+    {
+      "id": "verify_refute_i64_min_mod_minus_one",
+      "spec": "spec fn rem(a: i64, b: i64) -> i64 requires { b != 0 } ensures { result >= i64::MIN }",
+      "impl": "fn rem(a: i64, b: i64) -> i64 { return a % b; }",
+      "expect_status": "Refuted"
+    },
+    {
+      "id": "verify_ok_short_circuit_guard",
+      "spec": "spec fn guarded(a: i64, b: i64) -> i64 ensures { result == 0 || result == 1 }",
+      "impl": "fn guarded(a: i64, b: i64) -> i64 { if b != 0 && !(a == i64::MIN && b == -1) && a / b > 0 { return 1; } else { return 0; } }",
+      "expect_status": "Verified"
+    },
+    {
+      "id": "verify_refute_wrong_short_circuit_order",
+      "spec": "spec fn bad_sc(a: i64, b: i64) -> i64 ensures { result == 0 || result == 1 }",
+      "impl": "fn bad_sc(a: i64, b: i64) -> i64 { if a / b > 0 && b != 0 { return 1; } else { return 0; } }",
+      "expect_status": "Refuted"
+    },
+    {
+      "id": "verify_ok_if_expr_branch_isolation",
+      "spec": "spec fn safe_neg(x: i64) -> i64 ensures { result >= 0 }",
+      "impl": "fn safe_neg(x: i64) -> i64 { return if x == i64::MIN { 0 } else { if x < 0 { -x } else { x } }; }",
+      "expect_status": "Verified"
+    },
+    {
+      "id": "verify_ok_call_composition",
+      "spec": "spec fn dbl(x: i64) -> i64 requires { x >= -100 && x <= 100 } ensures { result == x + x }\nspec fn quad(x: i64) -> i64 requires { x >= -50 && x <= 50 } ensures { result == 4 * x }",
+      "impl": "fn dbl(x: i64) -> i64 { return x + x; }\nfn quad(x: i64) -> i64 { return dbl(dbl(x)); }",
+      "expect_status": "Verified"
+    },
+    {
+      "id": "verify_refute_temporal_callee_postcond_leak",
+      "spec": "spec fn assert_nz(x: i64) -> i64 ensures { x != 0 && result == 0 }\nspec fn caller(x: i64) -> i64 ensures { result >= i64::MIN }",
+      "impl": "fn assert_nz(x: i64) -> i64 { return 0; }\nfn caller(x: i64) -> i64 { let q = 10 / x; let _k = assert_nz(x); return q; }",
+      "expect_status": "Refuted"
+    }
+  ],
+  "refinement": [
+    {
+      "id": "refine_ok_conditional_postcondition_and_alpha_rename",
+      "old_spec": "spec fn f(x: i64) -> i64 requires { x >= 0 } ensures { result == x }",
+      "new_spec": "spec fn f(y: i64) -> i64 requires { true } ensures { (y >= 0 => result == y) && (y < 0 => result == 0) }",
+      "expect_refinement": true
+    },
+    {
+      "id": "refine_reject_weakened_postcondition",
+      "old_spec": "spec fn abs_v(x: i64) -> i64 requires { x > i64::MIN } ensures { result >= 0 && (x >= 0 => result == x) && (x < 0 => result == -x) }",
+      "new_spec": "spec fn abs_v(x: i64) -> i64 requires { x > i64::MIN } ensures { result >= 0 }",
+      "expect_refinement": false
+    },
+    {
+      "id": "refine_reject_strengthened_precondition",
+      "old_spec": "spec fn inc(x: i64) -> i64 requires { x < i64::MAX } ensures { result == x + 1 }",
+      "new_spec": "spec fn inc(x: i64) -> i64 requires { x >= 0 && x < i64::MAX } ensures { result == x + 1 }",
+      "expect_refinement": false
+    },
+    {
+      "id": "refine_reject_expanded_effects",
+      "old_spec": "spec fn tick(x: i64) -> i64 needs { Clock } ensures { result == x }",
+      "new_spec": "spec fn tick(x: i64) -> i64 needs { Clock, Network } ensures { result == x }",
+      "expect_refinement": false
+    },
+    {
+      "id": "refine_reject_expanded_modifies",
+      "old_spec": "spec fn upd(mut a: i64, mut b: i64) -> i64 modifies { a } ensures { result == a }",
+      "new_spec": "spec fn upd(mut a: i64, mut b: i64) -> i64 modifies { a, b } ensures { result == a }",
+      "expect_refinement": false
+    }
+  ],
+  "consistency": [
+    {
+      "id": "consistency_ok",
+      "spec": "spec fn inc(x: i64) -> i64 requires { x < i64::MAX } ensures { result == x + 1 }",
+      "expect_consistent": true
+    },
+    {
+      "id": "consistency_reject_unsat_pre",
+      "spec": "spec fn bad_pre(x: i64) -> i64 requires { x > 10 && x < 5 } ensures { result == 0 }",
+      "expect_consistent": false
+    },
+    {
+      "id": "consistency_reject_unsat_post",
+      "spec": "spec fn bad_post(x: i64) -> i64 requires { x == 1 } ensures { result > 5 && result < 3 }",
+      "expect_consistent": false
+    }
+  ],
+  "canonical_hashes_and_ed25519": {
+    "spec_a": "spec fn inc(x: i64) -> i64 version \"1.0\" requires { x < i64::MAX } ensures { result == x + 1 }",
+    "spec_a_alpha_renamed": "spec fn inc(y: i64) -> i64 version \"1.0\" requires { y < i64::MAX } ensures { result == y + 1 }",
+    "spec_mutated": "spec fn inc(x: i64) -> i64 version \"1.0\" requires { x < i64::MAX } ensures { result >= x }",
+    "impl_a": "fn inc(x: i64) -> i64 { return x + 1; }",
+    "expected_spec_merkle_hash": "0364f6a46feac1bc3a1d49814cde0e27648a70550467ef270a16cd8eb7e3c1df",
+    "expected_impl_canonical_hash": "c1d428dfd351a49e0e2fd30e0f7676a4f0ae11f35a82aa12b93363486bf1749a",
+    "rfc8032_seed_hex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+    "rfc8032_pub_hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    "project_id": "org/conformance",
+    "policy_version": 2,
+    "key_id": "alice",
+    "role": "spec-owner",
+    "min_approvals": 1,
+    "config_hash": "",
+    "breaking_change": false,
+    "expected_registry_canonical_hash": "c35395d3e2e43c3d46a340ea167d6c4ae5f702c2b46c485643379cdab31616d6",
+    "expected_ed25519_signature_hex": "1bd7aaf74dccd4cb8bdad5936fbdaf45f9f47d6bf49777b56e46d0841d73437ade6e14e331d406ba28525e042a5128479e1b6ccbf2b80cf749f574fc34a7ca0e"
+  }
+}

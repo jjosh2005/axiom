@@ -66,13 +66,17 @@ class TestAxiomV03GovernanceAndProofs(unittest.TestCase):
         self.assertFalse(res_unsigned.authenticated)
 
         # 2. Rogue key claiming key_id="alice" is REJECTED
-        approve_spec_file(spec, lock_p, approver="alice", key_path=rogue_key, key_id="alice")
+        approve_spec_file(
+            spec, lock_p, approver="alice", key_path=rogue_key, key_id="alice", keys_path=keys_reg
+        )
         res_rogue = check_spec_approval(spec, lock_p, keys_path=keys_reg)
         self.assertFalse(res_rogue.approved)
         self.assertFalse(res_rogue.authenticated)
 
         # 3. Genuine Alice Ed25519 signature is ACCEPTED and authenticated
-        approve_spec_file(spec, lock_p, approver="alice", key_path=alice_key, key_id="alice")
+        approve_spec_file(
+            spec, lock_p, approver="alice", key_path=alice_key, key_id="alice", keys_path=keys_reg
+        )
         res_ok = check_spec_approval(spec, lock_p, keys_path=keys_reg)
         self.assertTrue(res_ok.approved, res_ok.errors)
         self.assertTrue(res_ok.authenticated)
@@ -86,7 +90,9 @@ class TestAxiomV03GovernanceAndProofs(unittest.TestCase):
         self.assertFalse(check_spec_approval(spec, lock_p, keys_path=keys_reg).approved)
 
         # 5. Tampering version or breaking_change flag breaks signature -> REJECTED
-        approve_spec_file(spec, lock_p, approver="alice", key_path=alice_key, key_id="alice")
+        approve_spec_file(
+            spec, lock_p, approver="alice", key_path=alice_key, key_id="alice", keys_path=keys_reg
+        )
         data = json.loads(lock_p.read_text(encoding="utf-8"))
         data["functions"]["inc"]["breaking_change"] = True
         lock_p.write_text(json.dumps(data, indent=2), encoding="utf-8")
@@ -109,7 +115,7 @@ class TestAxiomV03GovernanceAndProofs(unittest.TestCase):
         generate_ed25519_keypair("bob", bob_key, registry_path=keys_reg, min_approvals=2)
 
         # 1 signature from Alice is insufficient for 2-of-2
-        approve_spec_file(spec, lock_p, key_path=alice_key, key_id="alice")
+        approve_spec_file(spec, lock_p, key_path=alice_key, key_id="alice", keys_path=keys_reg)
         self.assertFalse(check_spec_approval(spec, lock_p, keys_path=keys_reg).approved)
 
         # Attack: duplicate Alice's valid signature twice -> STILL REJECTED (distinct signers required!)
@@ -120,8 +126,10 @@ class TestAxiomV03GovernanceAndProofs(unittest.TestCase):
         self.assertFalse(check_spec_approval(spec, lock_p, keys_path=keys_reg).approved)
 
         # Genuine co-sign by Bob -> ACCEPTED (2 distinct valid signatures)
-        approve_spec_file(spec, lock_p, key_path=alice_key, key_id="alice")
-        approve_spec_file(spec, lock_p, key_path=bob_key, key_id="bob", co_sign=True)
+        approve_spec_file(spec, lock_p, key_path=alice_key, key_id="alice", keys_path=keys_reg)
+        approve_spec_file(
+            spec, lock_p, key_path=bob_key, key_id="bob", keys_path=keys_reg, co_sign=True
+        )
         res = check_spec_approval(spec, lock_p, keys_path=keys_reg)
         self.assertTrue(res.approved, res.errors)
         self.assertTrue(res.authenticated)
@@ -172,6 +180,7 @@ class TestAxiomV03GovernanceAndProofs(unittest.TestCase):
             lock_p,
             key_path=alice_key,
             key_id="alice",
+            keys_path=keys_reg,
             prev_spec=old_spec,
         )
         self.assertTrue(check_spec_approval(strengthened_spec, lock_p, keys_path=keys_reg).approved)
@@ -182,6 +191,7 @@ class TestAxiomV03GovernanceAndProofs(unittest.TestCase):
             lock_p,
             key_path=alice_key,
             key_id="alice",
+            keys_path=keys_reg,
             prev_spec=old_spec,
             allow_breaking=True,
         )
@@ -258,7 +268,7 @@ class TestAxiomV03GovernanceAndProofs(unittest.TestCase):
         proof_p = self.tmp / "inc.proof.json"
 
         generate_ed25519_keypair("alice", alice_key, registry_path=keys_reg)
-        approve_spec_file(spec, lock_p, key_path=alice_key, key_id="alice")
+        approve_spec_file(spec, lock_p, key_path=alice_key, key_id="alice", keys_path=keys_reg)
         approval = check_spec_approval(spec, lock_p, keys_path=keys_reg)
         self.assertTrue(approval.authenticated)
 
@@ -373,6 +383,163 @@ class TestAxiomV03GovernanceAndProofs(unittest.TestCase):
         revoke_key(reg_a, key_id="alice", bump_policy_version=False)
         res_revoked = check_spec_approval(spec, lock_a, keys_path=reg_a)
         self.assertFalse(res_revoked.approved)
+
+    def test_07_mandatory_registry_hash_and_external_trust_root_pinning(self) -> None:
+        from axiom.cli import main as cli_main
+
+        spec_p = self.tmp / "inc.spec.ax"
+        impl_p = self.tmp / "inc.impl.ax"
+        spec_p.write_text(
+            'spec fn inc(x: i64) -> i64 version "1.0" requires { x < i64::MAX } ensures { result == x + 1 }\n',
+            encoding="utf-8",
+        )
+        impl_p.write_text("fn inc(x: i64) -> i64 { return x + 1; }\n", encoding="utf-8")
+        spec = parse_spec(spec_p.read_text(encoding="utf-8"))
+
+        alice_key = self.tmp / "alice.key"
+        rogue_key = self.tmp / "rogue.key"
+        keys_reg = self.tmp / ".sis.keys.json"
+        rogue_reg = self.tmp / "rogue.keys.json"
+        lock_p = self.tmp / "inc.sis.lock"
+        proof_p = self.tmp / "inc.proof.json"
+
+        generate_ed25519_keypair("alice", alice_key, registry_path=keys_reg, min_approvals=1)
+        pinned_hash = registry_canonical_hash(load_key_registry(keys_reg))
+
+        # 1. Missing registry_hash (omitted when signing without keys_path) -> REJECTED in signed mode!
+        approve_spec_file(spec, lock_p, key_path=alice_key, key_id="alice")
+        res_empty = check_spec_approval(spec, lock_p, keys_path=keys_reg)
+        self.assertFalse(res_empty.approved)
+        self.assertTrue(any("registry_hash" in e for e in res_empty.errors))
+
+        # 2. Explicitly deleting registry_hash key from lockfile -> REJECTED!
+        data = json.loads(lock_p.read_text(encoding="utf-8"))
+        del data["registry_hash"]
+        lock_p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        res_missing = check_spec_approval(spec, lock_p, keys_path=keys_reg)
+        self.assertFalse(res_missing.approved)
+        self.assertTrue(any("registry_hash" in e for e in res_missing.errors))
+
+        # 3. Valid signed lockfile bound to keys_reg -> ACCEPTED with matching pinned_hash
+        approve_spec_file(spec, lock_p, key_path=alice_key, key_id="alice", keys_path=keys_reg)
+        res_ok = check_spec_approval(
+            spec, lock_p, keys_path=keys_reg, expected_registry_hash=pinned_hash
+        )
+        self.assertTrue(res_ok.approved, res_ok.errors)
+        self.assertTrue(res_ok.authenticated)
+
+        # 4. expected_registry_hash without keys_path -> FAIL CLOSED!
+        res_no_keys = check_spec_approval(spec, lock_p, expected_registry_hash=pinned_hash)
+        self.assertFalse(res_no_keys.approved)
+
+        # 5. Stale registry_hash: attacker adds rogue key to keys_reg (even keeping Alice) -> REJECTED!
+        generate_ed25519_keypair("rogue", rogue_key, registry_path=keys_reg, min_approvals=1)
+        res_stale = check_spec_approval(spec, lock_p, keys_path=keys_reg)
+        self.assertFalse(res_stale.approved)
+        self.assertTrue(any("registry_hash" in e for e in res_stale.errors))
+
+        # 6. Substituted registry + re-signed rogue lockfile -> REJECTED by externally pinned hash!
+        generate_ed25519_keypair("rogue", rogue_key, registry_path=rogue_reg, min_approvals=1)
+        rogue_lock = self.tmp / "rogue.sis.lock"
+        approve_spec_file(spec, rogue_lock, key_path=rogue_key, key_id="rogue", keys_path=rogue_reg)
+        res_sub = check_spec_approval(
+            spec, rogue_lock, keys_path=rogue_reg, expected_registry_hash=pinned_hash
+        )
+        self.assertFalse(res_sub.approved)
+        self.assertTrue(any("registry hash mismatch" in e for e in res_sub.errors))
+
+        # 7. CLI verify & check-proof expose --expected-registry-hash and fail closed on mismatch
+        clean_reg = self.tmp / "clean.keys.json"
+        generate_ed25519_keypair("alice", alice_key, registry_path=clean_reg, min_approvals=1)
+        clean_hash = registry_canonical_hash(load_key_registry(clean_reg))
+        self.assertEqual(
+            cli_main(
+                [
+                    "approve",
+                    str(spec_p),
+                    "--lock",
+                    str(lock_p),
+                    "--key",
+                    str(alice_key),
+                    "--key-id",
+                    "alice",
+                    "--keys",
+                    str(clean_reg),
+                ]
+            ),
+            0,
+        )
+        self.assertEqual(
+            cli_main(
+                [
+                    "verify",
+                    str(spec_p),
+                    str(impl_p),
+                    "--lock",
+                    str(lock_p),
+                    "--keys",
+                    str(clean_reg),
+                    "--expected-registry-hash",
+                    clean_hash,
+                    "--proof",
+                    str(proof_p),
+                ]
+            ),
+            0,
+        )
+        self.assertEqual(
+            cli_main(
+                [
+                    "check-proof",
+                    str(spec_p),
+                    str(impl_p),
+                    "--lock",
+                    str(lock_p),
+                    "--proof",
+                    str(proof_p),
+                    "--keys",
+                    str(clean_reg),
+                    "--expected-registry-hash",
+                    clean_hash,
+                ]
+            ),
+            0,
+        )
+        # Wrong expected hash rejected on both verify and check-proof
+        self.assertNotEqual(
+            cli_main(
+                [
+                    "verify",
+                    str(spec_p),
+                    str(impl_p),
+                    "--lock",
+                    str(lock_p),
+                    "--keys",
+                    str(clean_reg),
+                    "--expected-registry-hash",
+                    "f" * 64,
+                ]
+            ),
+            0,
+        )
+        self.assertNotEqual(
+            cli_main(
+                [
+                    "check-proof",
+                    str(spec_p),
+                    str(impl_p),
+                    "--lock",
+                    str(lock_p),
+                    "--proof",
+                    str(proof_p),
+                    "--keys",
+                    str(clean_reg),
+                    "--expected-registry-hash",
+                    "f" * 64,
+                ]
+            ),
+            0,
+        )
 
 
 if __name__ == "__main__":

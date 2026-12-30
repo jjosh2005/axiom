@@ -45,6 +45,9 @@ axiom/
 │   ├── THREAT_MODEL.md                 # Security threat model, key-registry trust root & TCB
 │   └── AXIOM_SPEC_v0.2.md              # Historical v0.2 design specification
 ├── CONTRIBUTING.md                     # Contributor setup, tracks & soundness rules
+├── conformance/
+│   ├── corpus.json                     # Shared Python <-> Blood semantic parity conformance corpus
+│   └── check_parity.py                 # Mandatory CI parity & cross-signing interoperability gate
 ├── compiler/
 │   └── axiom/                          # Native Blood compiler extension (namespace blood.axiom;)
 │       ├── ast.blood                   # AST nodes and error types
@@ -137,22 +140,24 @@ PYTHONPATH=src python -m unittest discover -s tests -v
 ```
 *(Keep `alice.ed25519.key` private and outside Git; commit `.sis.keys.json` under protected branch rules.)*
 
-### 2. Sign an Approved Specification (with Optional Transactional Refinement Gate)
+### 2. Sign an Approved Specification (with Mandatory Key-Registry Binding & Optional Transactional Refinement Gate)
 ```bash
 ./blood-fork/blood-axiom axiom approve examples/net_app.spec.ax \
     --config examples/axiom.json \
     --lock examples/net_app.sis.lock \
     --key /tmp/alice.ed25519.key \
-    --key-id alice
+    --key-id alice \
+    --keys examples/.sis.keys.json
 ```
 When updating an existing spec, pass `--prev-spec OLD.spec.ax` to automatically reject weakened contracts unless `--allow-breaking` is explicitly signed. For `m-of-n` team approvals, a second reviewer runs `approve` with `--co-sign`.
 
-### 3. Verify & Compile to a Native Executable
+### 3. Verify & Compile to a Native Executable (with Pinned Trust Root)
 ```bash
 ./blood-fork/blood-axiom axiom build examples/net_app.spec.ax examples/net_app.impl.ax \
     --config examples/axiom.json \
     --lock examples/net_app.sis.lock \
     --keys examples/.sis.keys.json \
+    --expected-registry-hash "<registry_hash printed by keygen>" \
     --proof examples/net_app.proof.json \
     -o /tmp/net_app
 

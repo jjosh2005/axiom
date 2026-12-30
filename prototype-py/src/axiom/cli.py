@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -123,13 +124,18 @@ def cmd_verify(args: argparse.Namespace) -> int:
     spec_file = parse_spec(Path(args.spec).read_text(encoding="utf-8"))
     impl_file = parse_impl(Path(args.impl).read_text(encoding="utf-8"))
 
-    # Pre-verification SIS gate: approval (+ Ed25519 signatures if --keys) & consistency
+    # Pre-verification SIS gate: approval (+ Ed25519 signatures & pinned registry hash if --keys) & consistency
+    expected_reg = args.expected_registry_hash or os.environ.get("AXIOM_EXPECTED_REGISTRY_HASH", "")
     authenticated = False
-    if args.lock:
+    if args.lock or args.keys or expected_reg:
+        if not args.lock:
+            print("[SIS-BLOCKED] --keys or --expected-registry-hash requires --lock FILE.")
+            return 1
         approval = check_spec_approval(
             spec_file,
             Path(args.lock),
             keys_path=Path(args.keys) if args.keys else None,
+            expected_registry_hash=expected_reg,
         )
         if not approval.approved:
             for err in approval.errors:
@@ -219,6 +225,7 @@ def cmd_refine(args: argparse.Namespace) -> int:
 def cmd_check_proof(args: argparse.Namespace) -> int:
     spec_file = parse_spec(Path(args.spec).read_text(encoding="utf-8"))
     impl_file = parse_impl(Path(args.impl).read_text(encoding="utf-8"))
+    expected_reg = args.expected_registry_hash or os.environ.get("AXIOM_EXPECTED_REGISTRY_HASH", "")
     res = validate_proof_artifact(
         spec_file,
         impl_file,
@@ -226,6 +233,7 @@ def cmd_check_proof(args: argparse.Namespace) -> int:
         Path(args.proof),
         keys_path=Path(args.keys) if args.keys else None,
         require_proof_checked=args.require_proof_checked,
+        expected_registry_hash=expected_reg,
     )
     if res.valid:
         mode = "ProofChecked" if res.proof_checked else "SolverVerified"
@@ -276,6 +284,11 @@ def main(argv: list[str] | None = None) -> int:
     p_ver.add_argument("impl")
     p_ver.add_argument("--lock", default=None)
     p_ver.add_argument("--keys", default=None, help="Trusted public-key registry (.sis.keys.json)")
+    p_ver.add_argument(
+        "--expected-registry-hash",
+        default="",
+        help="Externally pinned SHA-256 fingerprint of .sis.keys.json (or set AXIOM_EXPECTED_REGISTRY_HASH)",
+    )
     p_ver.add_argument("--proof", default=None)
     p_ver.add_argument("--certify", action="store_true", help="Generate cvc5 Alethe proofs and check via Carcara")
     p_ver.add_argument("--carcara", default=None, help="Explicit path to Carcara proof checker binary")
@@ -292,6 +305,11 @@ def main(argv: list[str] | None = None) -> int:
     p_chk.add_argument("--lock", required=True)
     p_chk.add_argument("--proof", required=True)
     p_chk.add_argument("--keys", default=None, help="Trusted public-key registry (.sis.keys.json)")
+    p_chk.add_argument(
+        "--expected-registry-hash",
+        default="",
+        help="Externally pinned SHA-256 fingerprint of .sis.keys.json (or set AXIOM_EXPECTED_REGISTRY_HASH)",
+    )
     p_chk.add_argument(
         "--require-proof-checked",
         action="store_true",

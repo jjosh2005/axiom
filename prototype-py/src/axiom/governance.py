@@ -63,15 +63,17 @@ def canonical_approval_payload(
     breaking_change: bool = False,
     project_id: str = "default",
     policy_version: int = 1,
+    registry_hash: str = "",
 ) -> bytes:
     """Domain-separated deterministic byte payload signed by Ed25519 (shared with Blood).
 
-    Binds approvals to project identity (`project_id`) and governance `policy_version`
-    to prevent cross-project and cross-policy replay attacks.
+    Binds approvals to project identity (`project_id`), governance `policy_version`,
+    and trusted key `registry_hash` to prevent cross-project, cross-policy, and
+    registry-substitution attacks.
     """
     brk = "true" if breaking_change else "false"
     msg = (
-        f"axiom-sis-v0.3|proj={project_id}|pol={policy_version}"
+        f"axiom-sis-v0.3|proj={project_id}|pol={policy_version}|reg={registry_hash}"
         f"|fn={fn_name}|ver={version}|spec={spec_merkle_hash}"
         f"|cfg={config_hash}|key={key_id}|breaking={brk}"
     )
@@ -262,6 +264,7 @@ def sign_approval_entry(
     breaking_change: bool = False,
     project_id: str = "default",
     policy_version: int = 1,
+    registry_hash: str = "",
 ) -> str:
     """Signs a canonical approval payload with an Ed25519 private seed, returning 128 hex chars."""
     seed_bytes = _parse_hex_bytes(seed_hex, 32, "Ed25519 private seed")
@@ -275,6 +278,7 @@ def sign_approval_entry(
         breaking_change=breaking_change,
         project_id=project_id,
         policy_version=policy_version,
+        registry_hash=registry_hash,
     )
     return priv.sign(payload).hex()
 
@@ -291,6 +295,7 @@ def verify_approval_signature(
     breaking_change: bool = False,
     project_id: str = "default",
     policy_version: int = 1,
+    registry_hash: str = "",
 ) -> bool:
     """Verifies an Ed25519 signature over a canonical approval payload."""
     try:
@@ -309,6 +314,7 @@ def verify_approval_signature(
         breaking_change=breaking_change,
         project_id=project_id,
         policy_version=policy_version,
+        registry_hash=registry_hash,
     )
     try:
         pub.verify(sig_bytes, payload)
