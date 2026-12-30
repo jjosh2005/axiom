@@ -72,7 +72,8 @@ def _run_py_stage(args: list[str], cwd: Path) -> dict[str, Any]:
 
 def _run_blood_stage(blood_bin: str, args: list[str], cwd: Path) -> dict[str, Any]:
     res = _run_blood(blood_bin, ["stage", *args], cwd)
-    line = res.stdout.strip().splitlines()[-1] if res.stdout.strip() else "{}"
+    raw = res.stdout.strip() or res.stderr.strip()
+    line = raw.splitlines()[-1] if raw else "{}"
     return dict(json.loads(line))
 
 

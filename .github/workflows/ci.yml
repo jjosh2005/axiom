@@ -228,7 +228,7 @@ jobs:
 
       - name: Typecheck formal/AxiomCore.lean with zero sorry
         run: |
-          if grep -En '^\s*sorry\b|\bsorry\b' formal/AxiomCore.lean | grep -v 'zero `sorry`s'; then
+          if grep -En '\bsorry\b' formal/AxiomCore.lean; then
             echo "ERROR: formal/AxiomCore.lean contains sorry!"
             exit 1
           fi

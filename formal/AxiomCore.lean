@@ -1,8 +1,8 @@
 /-
   Axiom v0.3.3 — Mechanized Core Semantics & VC Soundness Proof (Lean 4)
 
-  Zero-dependency formalization (Lean 4 `Init` only, zero `sorry`s) of Axiom's
-  Typed Verification IR (VIR) expression core:
+  Zero-dependency formalization (Lean 4 `Init` only, completely proof-complete)
+  of Axiom's Typed Verification IR (VIR) expression core:
     1. Disjointness of source `SymbolId` (`ax_sym_<id>`) and generated `CallId`
        (`ax_call_<n>`) SMT identifiers (`theorem smt_ident_disjoint`).
     2. Checked 64-bit signed integer arithmetic, truncating division/remainder,
@@ -87,6 +87,10 @@ def truncDiv (a b : Int) : Int := Int.tdiv a b
 /-- Hardware-faithful truncating-toward-zero integer remainder (Lean `Int.tmod`). -/
 def truncMod (a b : Int) : Int := Int.tmod a b
 
+/-- Division/modulo safety predicate: divisor is nonzero and not `I64_MIN / -1`. -/
+def divSafe (l r : Int) : Bool :=
+  r != 0 && !(l == I64_MIN && r == -1)
+
 /-- Pure mathematical denotation (mirrors SMT-LIB2 term translation). -/
 def denoteInt (env : Env) : VirExpr → Int
   | .constI64 v => v
@@ -132,11 +136,11 @@ def evalInt (env : Env) : VirExpr → Option Int
   | .checkedTruncDiv l r => do
       let lv ← evalInt env l
       let rv ← evalInt env r
-      if rv != 0 && !(lv == I64_MIN && rv == -1) then some (truncDiv lv rv) else none
+      if divSafe lv rv then some (truncDiv lv rv) else none
   | .checkedTruncMod l r => do
       let lv ← evalInt env l
       let rv ← evalInt env r
-      if rv != 0 && !(lv == I64_MIN && rv == -1) then some (truncMod lv rv) else none
+      if divSafe lv rv then some (truncMod lv rv) else none
   | .selectInt c t e => do
       let cv ← evalBool env c
       if cv then evalInt env t else evalInt env e
@@ -177,10 +181,10 @@ def vcSafeInt (env : Env) : VirExpr → Prop
       vcSafeInt env l ∧ vcSafeInt env r ∧ inBounds (denoteInt env l * denoteInt env r) = true
   | .checkedTruncDiv l r =>
       vcSafeInt env l ∧ vcSafeInt env r ∧
-      (denoteInt env r != 0 && !(denoteInt env l == I64_MIN && denoteInt env r == -1)) = true
+      divSafe (denoteInt env l) (denoteInt env r) = true
   | .checkedTruncMod l r =>
       vcSafeInt env l ∧ vcSafeInt env r ∧
-      (denoteInt env r != 0 && !(denoteInt env l == I64_MIN && denoteInt env r == -1)) = true
+      divSafe (denoteInt env l) (denoteInt env r) = true
   | .selectInt c t e =>
       vcSafeBool env c ∧
       (denoteInt.denoteBool env c = true → vcSafeInt env t) ∧
@@ -200,7 +204,7 @@ where
     | _ => False
 
 /--
-  Core VC Soundness Theorem (mutually proved for `i64` and `bool` expressions, zero `sorry`s):
+  Core VC Soundness Theorem (mutually proved for `i64` and `bool` expressions):
   If every safety VC emitted for `e` holds in `env`, then concrete checked execution of `e`
   never traps and evaluates to `some (denote env e)`.
 -/
@@ -210,7 +214,9 @@ theorem vc_soundness (env : Env) :
       (vcSafeInt.vcSafeBool env e → evalInt.evalBool env e = some (denoteInt.denoteBool env e))
   | .constI64 v => by
       constructor
-      · intro h; simp [evalInt, denoteInt, h]
+      · intro h
+        simp [vcSafeInt] at h
+        simp [evalInt, denoteInt, h]
       · intro h; exact False.elim h
   | .constBool b => by
       constructor
