@@ -16,7 +16,7 @@ index 15aabde..131ea44 100644
              let (text, code) = provide { std.os.Libc } { blood.drive_core.toolchain_update_exec(check, offline) }
              render_command_output("update", text, code, cli_exit_is_non_error(inv.cmd, code), inv.format)
 diff --git a/compiler/drive/cli_parse.blood b/compiler/drive/cli_parse.blood
-index 0fb4030..0e132ef 100644
+index 0fb4030..eb755b0 100644
 --- a/compiler/drive/cli_parse.blood
 +++ b/compiler/drive/cli_parse.blood
 @@ -13,7 +13,7 @@ pub const DRIVE_DEFAULT_BRANCH: str = "main"
@@ -44,7 +44,7 @@ index 0fb4030..0e132ef 100644
 +    VerbSpec {
 +        kind: CommandVerb.Axiom,
 +        verb: "axiom",
-+        args_help: "init-config|keygen|approve|verify|build|refine|check-proof [ARGS...] [-o OUT] [--config FILE] [--lock FILE] [--keys FILE] [--expected-registry-hash SHA256] [--key FILE] [--key-id ID] [--prev-spec FILE] [--proof FILE] [--approver NAME] [--entry FN] [--emit-blood FILE] [--id ID] [--out-key FILE] [--min-approvals N] [--allow-breaking] [--co-sign]",
++        args_help: "init-config|keygen|approve|verify|build|refine|check-proof|stage [ARGS...] [-o OUT] [--config FILE] [--lock FILE] [--keys FILE] [--expected-registry-hash SHA256] [--key FILE] [--key-id ID] [--prev-spec FILE] [--proof FILE] [--approver NAME] [--entry FN] [--emit-blood FILE] [--id ID] [--out-key FILE] [--min-approvals N] [--allow-breaking] [--co-sign]",
 +        flags: "-o= --config= --lock= --keys= --expected-registry-hash= --key= --key-id= --prev-spec= --proof= --approver= --entry= --emit-blood= --id= --out-key= --min-approvals= --allow-breaking --co-sign",
 +        store_policy: StorePolicy.NoStore,
 +        stage: blood.drive_core.ProfileStage.Check,

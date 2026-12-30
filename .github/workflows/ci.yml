@@ -15,6 +15,8 @@ env:
   BLOOD_SHA256: "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
   CARCARA_URL: "https://github.com/ufmg-smite/carcara/releases/download/carcara-1.2.0/carcara-linux"
   CARCARA_SHA256: "37fa4204911ea77c9a450fd4585cf9c434fc479b4b7cb572fae496102e6c9773"
+  LEAN_URL: "https://github.com/leanprover/lean4/releases/download/v4.37.1/lean-4.37.1-linux.tar.zst"
+  LEAN_SHA256: "dd354d8f12414de3ca9c53290c70c38f4272bd6d6c9b659da24fd3438873bea1"
 
 jobs:
   python-verify-fuzz-security:
@@ -205,3 +207,29 @@ jobs:
         run: |
           bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
           ./actionlint -color
+
+  lean-formal-core:
+    name: Lean 4 Mechanized Core Semantics Proof (Zero Sorry)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout axiom
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Lean 4.37.1 (SHA-256 verified)
+        run: |
+          sudo apt-get update && sudo apt-get install -y zstd
+          mkdir -p /tmp/lean4
+          curl -fsSL "$LEAN_URL" -o /tmp/lean4.tar.zst
+          echo "$LEAN_SHA256  /tmp/lean4.tar.zst" | sha256sum -c -
+          tar --zstd -xf /tmp/lean4.tar.zst -C /tmp/lean4
+          LEAN_BIN_DIR=$(dirname "$(find /tmp/lean4 -name lean -type f | head -n 1)")
+          echo "$LEAN_BIN_DIR" >> "$GITHUB_PATH"
+          "$LEAN_BIN_DIR/lean" --version
+
+      - name: Typecheck formal/AxiomCore.lean with zero sorry
+        run: |
+          if grep -En '^\s*sorry\b|\bsorry\b' formal/AxiomCore.lean | grep -v 'zero `sorry`s'; then
+            echo "ERROR: formal/AxiomCore.lean contains sorry!"
+            exit 1
+          fi
+          lean formal/AxiomCore.lean

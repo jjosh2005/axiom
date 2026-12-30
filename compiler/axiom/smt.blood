@@ -1,4 +1,10 @@
 /// Pure-Blood SMT-LIB2 Verification Condition (VC) generator and external Z3 solver bridge.
+///
+/// Operates directly on Independent Typed VIR (`VirExpr` / `VirStmt` with unique integer
+/// `SymbolId`s) and enforces structurally disjoint SMT namespaces:
+///   - VIR symbols (`VirSymbol.id`)  -> `ax_sym_<id>`
+///   - Generated call results        -> `ax_call_<counter>`
+///   - SIS standalone spec vars      -> `ax_v_<name>`
 namespace blood.axiom;
 
 /// Strict tri-state verification outcome. `Unknown` is never promoted to `Verified`.
@@ -64,8 +70,21 @@ pub fn smt_sort(type_name: str) -> str {
     if type_name == "bool" { "Bool" } else { "Int" }
 }
 
-/// Namespaces user identifiers in SMT-LIB2 so reserved SMT keywords (`and`, `div`, `ite`, `assert`, etc.)
-/// can never collide with or inject into SMT-LIB2 syntax.
+/// Disjoint SMT-LIB2 identifier for a Typed VIR symbol (`SymbolId`).
+pub fn smt_sym(sym_id: u64) -> str {
+    let s: str = ""
+    std.text.push_u64(mut s, sym_id)
+    "ax_sym_$s"
+}
+
+/// Disjoint SMT-LIB2 identifier for a generated call result.
+priv fn smt_call(counter: u64) -> str {
+    let s: str = ""
+    std.text.push_u64(mut s, counter)
+    "ax_call_$s"
+}
+
+/// Namespaces user identifiers in standalone SIS spec checks (`ax_v_<name>`).
 pub fn smt_var(name: str) -> str {
     "ax_v_$name"
 }
@@ -89,22 +108,12 @@ pub fn smt_trunc_mod(l: str, r: str) -> str {
     "(- $l (* $q $r))"
 }
 
-/// Tracks fresh symbolic call variables and callee postcondition assumptions during symbolic execution.
-pub struct CallCtx {
-    pub all_specs: Map<str, FnSpec>
-    pub counter: u64 = 0
-    pub call_decls: Vec<(str, str)> = []
-    pub call_assums: Vec<str> = []
-}
-
-/// Converts an `AxiomExpr` into an SMT-LIB2 term, optionally collecting overflow/div-by-zero VCs
-/// and enforcing callee preconditions / assuming callee postconditions via `call_ctx`.
-pub fn expr_to_smt_ctx(
+/// Translates a pure mathematical `AxiomExpr` (no calls/overflow traps) for SIS consistency & refinement.
+pub fn expr_to_smt(
     expr: AxiomExpr,
     env: Map<str, str>,
-    check_overflow: bool,
-    mut safety: Vec<SafetyVc>,
-    mut call_ctx: CallCtx,
+    _check_overflow: bool,
+    mut _safety: Vec<SafetyVc>,
 ) -> str {
     match expr {
         AxiomExpr.IntLit { value } => smt_int_lit(value)
@@ -114,122 +123,17 @@ pub fn expr_to_smt_ctx(
             Option.None => smt_var(name)
         }
         AxiomExpr.Unary { op, operand } => {
-            let v = expr_to_smt_ctx(operand, env, check_overflow, mut safety, mut call_ctx)
-            if op == "-" {
-                let res = "(- $v)"
-                if check_overflow {
-                    safety.push(SafetyVc {
-                        label: "negation_overflow",
-                        goal: smt_i64_bounds(res),
-                        decls_before: call_ctx.call_decls.clone(),
-                        assums_before: call_ctx.call_assums.clone(),
-                    })
-                }
-                return res
-            }
-            "(not $v)"
+            let v = expr_to_smt(operand, env, false, mut _safety)
+            if op == "-" { "(- $v)" } else { "(not $v)" }
         }
         AxiomExpr.Binary { op, left, right } => {
-            // Short-circuit logical operators guard RHS safety VCs and call assumptions!
-            if op == "&&" || op == "||" || op == "=>" {
-                let l = expr_to_smt_ctx(left, env, check_overflow, mut safety, mut call_ctx)
-                let guard = if op == "||" { "(not $l)" } else { l.clone() }
-                let pre_decls_len = call_ctx.call_decls.len()
-                let pre_assums_len = call_ctx.call_assums.len()
-                let r_ctx = call_ctx.clone()
-                let r_safety: Vec<SafetyVc> = []
-                let r = expr_to_smt_ctx(right, env, check_overflow, mut r_safety, mut r_ctx)
-                call_ctx.counter = r_ctx.counter
-                for i in pre_decls_len..r_ctx.call_decls.len() {
-                    call_ctx.call_decls.push(r_ctx.call_decls[i].clone())
-                }
-                for i in pre_assums_len..r_ctx.call_assums.len() {
-                    call_ctx.call_assums.push("(=> $guard ${r_ctx.call_assums[i]})")
-                }
-                for sv in r_safety {
-                    safety.push(SafetyVc {
-                        label: sv.label.clone(),
-                        goal: "(=> $guard ${sv.goal})",
-                        decls_before: sv.decls_before.clone(),
-                        assums_before: sv.assums_before.clone(),
-                    })
-                }
-                if op == "&&" { return "(and $l $r)" }
-                if op == "||" { return "(or $l $r)" }
-                return "(=> $l $r)"
-            }
-            let l = expr_to_smt_ctx(left, env, check_overflow, mut safety, mut call_ctx)
-            let r = expr_to_smt_ctx(right, env, check_overflow, mut safety, mut call_ctx)
-            if op == "+" {
-                let res = "(+ $l $r)"
-                if check_overflow {
-                    safety.push(SafetyVc {
-                        label: "add_overflow",
-                        goal: smt_i64_bounds(res),
-                        decls_before: call_ctx.call_decls.clone(),
-                        assums_before: call_ctx.call_assums.clone(),
-                    })
-                }
-                return res
-            }
-            if op == "-" {
-                let res = "(- $l $r)"
-                if check_overflow {
-                    safety.push(SafetyVc {
-                        label: "sub_overflow",
-                        goal: smt_i64_bounds(res),
-                        decls_before: call_ctx.call_decls.clone(),
-                        assums_before: call_ctx.call_assums.clone(),
-                    })
-                }
-                return res
-            }
-            if op == "*" {
-                let res = "(* $l $r)"
-                if check_overflow {
-                    safety.push(SafetyVc {
-                        label: "mul_overflow",
-                        goal: smt_i64_bounds(res),
-                        decls_before: call_ctx.call_decls.clone(),
-                        assums_before: call_ctx.call_assums.clone(),
-                    })
-                }
-                return res
-            }
-            if op == "/" {
-                if check_overflow {
-                    safety.push(SafetyVc {
-                        label: "div_by_zero",
-                        goal: "(not (= $r 0))",
-                        decls_before: call_ctx.call_decls.clone(),
-                        assums_before: call_ctx.call_assums.clone(),
-                    })
-                    safety.push(SafetyVc {
-                        label: "div_overflow",
-                        goal: "(not (and (= $l ${smt_i64_min()}) (= $r (- 1))))",
-                        decls_before: call_ctx.call_decls.clone(),
-                        assums_before: call_ctx.call_assums.clone(),
-                    })
-                }
-                return smt_trunc_div(l, r)
-            }
-            if op == "%" {
-                if check_overflow {
-                    safety.push(SafetyVc {
-                        label: "mod_by_zero",
-                        goal: "(not (= $r 0))",
-                        decls_before: call_ctx.call_decls.clone(),
-                        assums_before: call_ctx.call_assums.clone(),
-                    })
-                    safety.push(SafetyVc {
-                        label: "mod_overflow",
-                        goal: "(not (and (= $l ${smt_i64_min()}) (= $r (- 1))))",
-                        decls_before: call_ctx.call_decls.clone(),
-                        assums_before: call_ctx.call_assums.clone(),
-                    })
-                }
-                return smt_trunc_mod(l, r)
-            }
+            let l = expr_to_smt(left, env, false, mut _safety)
+            let r = expr_to_smt(right, env, false, mut _safety)
+            if op == "+" { return "(+ $l $r)" }
+            if op == "-" { return "(- $l $r)" }
+            if op == "*" { return "(* $l $r)" }
+            if op == "/" { return smt_trunc_div(l, r) }
+            if op == "%" { return smt_trunc_mod(l, r) }
             if op == "==" { return "(= $l $r)" }
             if op == "!=" { return "(not (= $l $r))" }
             if op == "<" { return "(< $l $r)" }
@@ -242,32 +146,250 @@ pub fn expr_to_smt_ctx(
             "false"
         }
         AxiomExpr.IfExpr { cond, then_expr, else_expr } => {
-            let c = expr_to_smt_ctx(cond, env, check_overflow, mut safety, mut call_ctx)
+            let c = expr_to_smt(cond, env, false, mut _safety)
+            let t = expr_to_smt(then_expr, env, false, mut _safety)
+            let e = expr_to_smt(else_expr, env, false, mut _safety)
+            "(ite $c $t $e)"
+        }
+        AxiomExpr.Call { callee, args } => {
+            let parts: Vec<str> = []
+            for a in args { parts.push(expr_to_smt(a, env, false, mut _safety)) }
+            if parts.len() == 0 { callee.clone() } else { "($callee ${std.text.join(parts, " ")})" }
+        }
+    }
+}
+
+/// Tracks fresh symbolic call variables (`ax_call_<n>`) and callee postcondition assumptions.
+priv struct VirCallCtx {
+    priv vir_specs: Map<str, VirSpec>
+    priv counter: u64 = 0
+    priv call_decls: Vec<(str, str)> = []
+    priv call_assums: Vec<str> = []
+}
+
+/// Translates a Typed VIR expression (`SymbolId`-keyed) into SMT-LIB2, collecting safety VCs
+/// and call-contract assumptions with guaranteed disjoint `ax_sym_*` / `ax_call_*` namespaces.
+priv fn vir_expr_to_smt_ctx(
+    expr: VirExpr,
+    env: Map<u64, str>,
+    check_overflow: bool,
+    mut safety: Vec<SafetyVc>,
+    mut call_ctx: VirCallCtx,
+) -> str {
+    match expr {
+        VirExpr.ConstI64 { value } => smt_int_lit(value)
+        VirExpr.ConstBool { value } => if value { "true" } else { "false" }
+        VirExpr.Var { sym_id, .. } => match env.lookup(sym_id) {
+            Option.Some(mapped) => mapped
+            Option.None => smt_sym(sym_id)
+        }
+        VirExpr.CheckedNeg { operand } => {
+            let v = vir_expr_to_smt_ctx(operand, env, check_overflow, mut safety, mut call_ctx)
+            let res = "(- $v)"
+            if check_overflow {
+                safety.push(SafetyVc {
+                    label: "negation_overflow",
+                    goal: smt_i64_bounds(res),
+                    decls_before: call_ctx.call_decls.clone(),
+                    assums_before: call_ctx.call_assums.clone(),
+                })
+            }
+            res
+        }
+        VirExpr.BoolNot { operand } => {
+            let v = vir_expr_to_smt_ctx(operand, env, check_overflow, mut safety, mut call_ctx)
+            "(not $v)"
+        }
+        VirExpr.ShortAnd { left, right } => {
+            let l = vir_expr_to_smt_ctx(left, env, check_overflow, mut safety, mut call_ctx)
+            let pre_decls_len = call_ctx.call_decls.len()
+            let pre_assums_len = call_ctx.call_assums.len()
+            let r_ctx = call_ctx.clone()
+            let r_safety: Vec<SafetyVc> = []
+            let r = vir_expr_to_smt_ctx(right, env, check_overflow, mut r_safety, mut r_ctx)
+            call_ctx.counter = r_ctx.counter
+            for i in pre_decls_len..r_ctx.call_decls.len() { call_ctx.call_decls.push(r_ctx.call_decls[i].clone()) }
+            for i in pre_assums_len..r_ctx.call_assums.len() { call_ctx.call_assums.push("(=> $l ${r_ctx.call_assums[i]})") }
+            for sv in r_safety {
+                safety.push(SafetyVc {
+                    label: sv.label.clone(),
+                    goal: "(=> $l ${sv.goal})",
+                    decls_before: sv.decls_before.clone(),
+                    assums_before: sv.assums_before.clone(),
+                })
+            }
+            "(and $l $r)"
+        }
+        VirExpr.ShortOr { left, right } => {
+            let l = vir_expr_to_smt_ctx(left, env, check_overflow, mut safety, mut call_ctx)
+            let guard = "(not $l)"
+            let pre_decls_len = call_ctx.call_decls.len()
+            let pre_assums_len = call_ctx.call_assums.len()
+            let r_ctx = call_ctx.clone()
+            let r_safety: Vec<SafetyVc> = []
+            let r = vir_expr_to_smt_ctx(right, env, check_overflow, mut r_safety, mut r_ctx)
+            call_ctx.counter = r_ctx.counter
+            for i in pre_decls_len..r_ctx.call_decls.len() { call_ctx.call_decls.push(r_ctx.call_decls[i].clone()) }
+            for i in pre_assums_len..r_ctx.call_assums.len() { call_ctx.call_assums.push("(=> $guard ${r_ctx.call_assums[i]})") }
+            for sv in r_safety {
+                safety.push(SafetyVc {
+                    label: sv.label.clone(),
+                    goal: "(=> $guard ${sv.goal})",
+                    decls_before: sv.decls_before.clone(),
+                    assums_before: sv.assums_before.clone(),
+                })
+            }
+            "(or $l $r)"
+        }
+        VirExpr.Implies { left, right } => {
+            let l = vir_expr_to_smt_ctx(left, env, check_overflow, mut safety, mut call_ctx)
+            let pre_decls_len = call_ctx.call_decls.len()
+            let pre_assums_len = call_ctx.call_assums.len()
+            let r_ctx = call_ctx.clone()
+            let r_safety: Vec<SafetyVc> = []
+            let r = vir_expr_to_smt_ctx(right, env, check_overflow, mut r_safety, mut r_ctx)
+            call_ctx.counter = r_ctx.counter
+            for i in pre_decls_len..r_ctx.call_decls.len() { call_ctx.call_decls.push(r_ctx.call_decls[i].clone()) }
+            for i in pre_assums_len..r_ctx.call_assums.len() { call_ctx.call_assums.push("(=> $l ${r_ctx.call_assums[i]})") }
+            for sv in r_safety {
+                safety.push(SafetyVc {
+                    label: sv.label.clone(),
+                    goal: "(=> $l ${sv.goal})",
+                    decls_before: sv.decls_before.clone(),
+                    assums_before: sv.assums_before.clone(),
+                })
+            }
+            "(=> $l $r)"
+        }
+        VirExpr.CheckedAdd { left, right } => {
+            let l = vir_expr_to_smt_ctx(left, env, check_overflow, mut safety, mut call_ctx)
+            let r = vir_expr_to_smt_ctx(right, env, check_overflow, mut safety, mut call_ctx)
+            let res = "(+ $l $r)"
+            if check_overflow {
+                safety.push(SafetyVc {
+                    label: "add_overflow",
+                    goal: smt_i64_bounds(res),
+                    decls_before: call_ctx.call_decls.clone(),
+                    assums_before: call_ctx.call_assums.clone(),
+                })
+            }
+            res
+        }
+        VirExpr.CheckedSub { left, right } => {
+            let l = vir_expr_to_smt_ctx(left, env, check_overflow, mut safety, mut call_ctx)
+            let r = vir_expr_to_smt_ctx(right, env, check_overflow, mut safety, mut call_ctx)
+            let res = "(- $l $r)"
+            if check_overflow {
+                safety.push(SafetyVc {
+                    label: "sub_overflow",
+                    goal: smt_i64_bounds(res),
+                    decls_before: call_ctx.call_decls.clone(),
+                    assums_before: call_ctx.call_assums.clone(),
+                })
+            }
+            res
+        }
+        VirExpr.CheckedMul { left, right } => {
+            let l = vir_expr_to_smt_ctx(left, env, check_overflow, mut safety, mut call_ctx)
+            let r = vir_expr_to_smt_ctx(right, env, check_overflow, mut safety, mut call_ctx)
+            let res = "(* $l $r)"
+            if check_overflow {
+                safety.push(SafetyVc {
+                    label: "mul_overflow",
+                    goal: smt_i64_bounds(res),
+                    decls_before: call_ctx.call_decls.clone(),
+                    assums_before: call_ctx.call_assums.clone(),
+                })
+            }
+            res
+        }
+        VirExpr.CheckedTruncDiv { left, right } => {
+            let l = vir_expr_to_smt_ctx(left, env, check_overflow, mut safety, mut call_ctx)
+            let r = vir_expr_to_smt_ctx(right, env, check_overflow, mut safety, mut call_ctx)
+            if check_overflow {
+                safety.push(SafetyVc {
+                    label: "div_by_zero",
+                    goal: "(not (= $r 0))",
+                    decls_before: call_ctx.call_decls.clone(),
+                    assums_before: call_ctx.call_assums.clone(),
+                })
+                safety.push(SafetyVc {
+                    label: "div_overflow",
+                    goal: "(not (and (= $l ${smt_i64_min()}) (= $r (- 1))))",
+                    decls_before: call_ctx.call_decls.clone(),
+                    assums_before: call_ctx.call_assums.clone(),
+                })
+            }
+            smt_trunc_div(l, r)
+        }
+        VirExpr.CheckedTruncMod { left, right } => {
+            let l = vir_expr_to_smt_ctx(left, env, check_overflow, mut safety, mut call_ctx)
+            let r = vir_expr_to_smt_ctx(right, env, check_overflow, mut safety, mut call_ctx)
+            if check_overflow {
+                safety.push(SafetyVc {
+                    label: "mod_by_zero",
+                    goal: "(not (= $r 0))",
+                    decls_before: call_ctx.call_decls.clone(),
+                    assums_before: call_ctx.call_assums.clone(),
+                })
+                safety.push(SafetyVc {
+                    label: "mod_overflow",
+                    goal: "(not (and (= $l ${smt_i64_min()}) (= $r (- 1))))",
+                    decls_before: call_ctx.call_decls.clone(),
+                    assums_before: call_ctx.call_assums.clone(),
+                })
+            }
+            smt_trunc_mod(l, r)
+        }
+        VirExpr.Eq { left, right } => {
+            let l = vir_expr_to_smt_ctx(left, env, check_overflow, mut safety, mut call_ctx)
+            let r = vir_expr_to_smt_ctx(right, env, check_overflow, mut safety, mut call_ctx)
+            "(= $l $r)"
+        }
+        VirExpr.Ne { left, right } => {
+            let l = vir_expr_to_smt_ctx(left, env, check_overflow, mut safety, mut call_ctx)
+            let r = vir_expr_to_smt_ctx(right, env, check_overflow, mut safety, mut call_ctx)
+            "(not (= $l $r))"
+        }
+        VirExpr.Lt { left, right } => {
+            let l = vir_expr_to_smt_ctx(left, env, check_overflow, mut safety, mut call_ctx)
+            let r = vir_expr_to_smt_ctx(right, env, check_overflow, mut safety, mut call_ctx)
+            "(< $l $r)"
+        }
+        VirExpr.Le { left, right } => {
+            let l = vir_expr_to_smt_ctx(left, env, check_overflow, mut safety, mut call_ctx)
+            let r = vir_expr_to_smt_ctx(right, env, check_overflow, mut safety, mut call_ctx)
+            "(<= $l $r)"
+        }
+        VirExpr.Gt { left, right } => {
+            let l = vir_expr_to_smt_ctx(left, env, check_overflow, mut safety, mut call_ctx)
+            let r = vir_expr_to_smt_ctx(right, env, check_overflow, mut safety, mut call_ctx)
+            "(> $l $r)"
+        }
+        VirExpr.Ge { left, right } => {
+            let l = vir_expr_to_smt_ctx(left, env, check_overflow, mut safety, mut call_ctx)
+            let r = vir_expr_to_smt_ctx(right, env, check_overflow, mut safety, mut call_ctx)
+            "(>= $l $r)"
+        }
+        VirExpr.Select { cond, then_expr, else_expr, .. } => {
+            let c = vir_expr_to_smt_ctx(cond, env, check_overflow, mut safety, mut call_ctx)
             let base_decls_len = call_ctx.call_decls.len()
             let base_assums_len = call_ctx.call_assums.len()
 
             let t_ctx = call_ctx.clone()
             let t_safety: Vec<SafetyVc> = []
-            let t = expr_to_smt_ctx(then_expr, env, check_overflow, mut t_safety, mut t_ctx)
+            let t = vir_expr_to_smt_ctx(then_expr, env, check_overflow, mut t_safety, mut t_ctx)
 
             let e_ctx = call_ctx.clone()
             e_ctx.counter = t_ctx.counter
             let e_safety: Vec<SafetyVc> = []
-            let e = expr_to_smt_ctx(else_expr, env, check_overflow, mut e_safety, mut e_ctx)
+            let e = vir_expr_to_smt_ctx(else_expr, env, check_overflow, mut e_safety, mut e_ctx)
 
             call_ctx.counter = e_ctx.counter
-            for i in base_decls_len..t_ctx.call_decls.len() {
-                call_ctx.call_decls.push(t_ctx.call_decls[i].clone())
-            }
-            for i in base_decls_len..e_ctx.call_decls.len() {
-                call_ctx.call_decls.push(e_ctx.call_decls[i].clone())
-            }
-            for i in base_assums_len..t_ctx.call_assums.len() {
-                call_ctx.call_assums.push("(=> $c ${t_ctx.call_assums[i]})")
-            }
-            for i in base_assums_len..e_ctx.call_assums.len() {
-                call_ctx.call_assums.push("(=> (not $c) ${e_ctx.call_assums[i]})")
-            }
+            for i in base_decls_len..t_ctx.call_decls.len() { call_ctx.call_decls.push(t_ctx.call_decls[i].clone()) }
+            for i in base_decls_len..e_ctx.call_decls.len() { call_ctx.call_decls.push(e_ctx.call_decls[i].clone()) }
+            for i in base_assums_len..t_ctx.call_assums.len() { call_ctx.call_assums.push("(=> $c ${t_ctx.call_assums[i]})") }
+            for i in base_assums_len..e_ctx.call_assums.len() { call_ctx.call_assums.push("(=> (not $c) ${e_ctx.call_assums[i]})") }
             for sv in t_safety {
                 safety.push(SafetyVc {
                     label: sv.label.clone(),
@@ -286,23 +408,22 @@ pub fn expr_to_smt_ctx(
             }
             "(ite $c $t $e)"
         }
-        AxiomExpr.Call { callee, args } => {
+        VirExpr.Call { callee, args, .. } => {
             let arg_strs: Vec<str> = []
             for a in args {
-                arg_strs.push(expr_to_smt_ctx(a, env, check_overflow, mut safety, mut call_ctx))
+                arg_strs.push(vir_expr_to_smt_ctx(a, env, check_overflow, mut safety, mut call_ctx))
             }
-            if call_ctx.all_specs.lookup(callee) is Option.Some(callee_spec) {
-                let callee_env: Map<str, str> = Map.new<str, str>()
+            if call_ctx.vir_specs.lookup(callee) is Option.Some(callee_spec) {
+                let callee_env: Map<u64, str> = Map.new<u64, str>()
                 for i in 0..callee_spec.params.len() {
                     if i < arg_strs.len() {
-                        callee_env.insert(callee_spec.params[i].name.clone(), arg_strs[i].clone())
+                        callee_env.insert(callee_spec.params[i].id, arg_strs[i].clone())
                     }
                 }
                 let dummy: Vec<SafetyVc> = []
-                let dummy_ctx = CallCtx { all_specs: Map.new<str, FnSpec>() }
-                // Caller must establish every callee precondition (using only assumptions prior to this call)
+                let dummy_ctx = VirCallCtx { vir_specs: Map.new<str, VirSpec>() }
                 for i in 0..callee_spec.preconds.len() {
-                    let pre_smt = expr_to_smt_ctx(callee_spec.preconds[i].clone(), callee_env, false, mut dummy, mut dummy_ctx)
+                    let pre_smt = vir_expr_to_smt_ctx(callee_spec.preconds[i].clone(), callee_env, false, mut dummy, mut dummy_ctx)
                     safety.push(SafetyVc {
                         label: "call_${callee}_pre_$i",
                         goal: pre_smt,
@@ -310,16 +431,15 @@ pub fn expr_to_smt_ctx(
                         assums_before: call_ctx.call_assums.clone(),
                     })
                 }
-                // Bind fresh symbolic return value and assume callee postconditions
-                call_ctx.counter = call_ctx.counter + 1
-                let fresh = "__call_${callee}_${call_ctx.counter}"
+                call_ctx.counter = call_ctx.counter + 1u64
+                let fresh = smt_call(call_ctx.counter)
                 call_ctx.call_decls.push((fresh.clone(), smt_sort(callee_spec.ret_type)))
                 if callee_spec.ret_type == "i64" {
                     call_ctx.call_assums.push(smt_i64_bounds(fresh))
                 }
-                callee_env.insert("result", fresh.clone())
+                callee_env.insert(RESULT_SYM_ID, fresh.clone())
                 for ens in callee_spec.postconds {
-                    let ens_smt = expr_to_smt_ctx(ens, callee_env, false, mut dummy, mut dummy_ctx)
+                    let ens_smt = vir_expr_to_smt_ctx(ens, callee_env, false, mut dummy, mut dummy_ctx)
                     call_ctx.call_assums.push(ens_smt)
                 }
                 return fresh
@@ -333,15 +453,10 @@ pub fn expr_to_smt_ctx(
     }
 }
 
-/// Converts an `AxiomExpr` into an SMT-LIB2 term without call-contract expansion.
-pub fn expr_to_smt(
-    expr: AxiomExpr,
-    env: Map<str, str>,
-    check_overflow: bool,
-    mut safety: Vec<SafetyVc>,
-) -> str {
-    let ctx = CallCtx { all_specs: Map.new<str, FnSpec>() }
-    expr_to_smt_ctx(expr, env, check_overflow, mut safety, mut ctx)
+priv fn vir_expr_to_smt_pure(expr: VirExpr, env: Map<u64, str>) -> str {
+    let dummy: Vec<SafetyVc> = []
+    let ctx = VirCallCtx { vir_specs: Map.new<str, VirSpec>() }
+    vir_expr_to_smt_ctx(expr, env, false, mut dummy, mut ctx)
 }
 
 priv struct ExecPath {
@@ -371,14 +486,14 @@ priv fn stamp_path_conds(vcs: Vec<SafetyVc>, start_idx: u64, conds: Vec<str>) ->
     out
 }
 
-priv fn exec_stmts_from(
-    stmts: Vec<AxiomStmt>,
+priv fn exec_vir_stmts_from(
+    stmts: Vec<VirStmt>,
     idx: u64,
-    env: Map<str, str>,
+    env: Map<u64, str>,
     path_conds: Vec<str>,
     safety_vcs: Vec<SafetyVc>,
     check_overflow: bool,
-    mut call_ctx: CallCtx,
+    mut call_ctx: VirCallCtx,
 ) -> Vec<ExecPath> {
     if idx >= stmts.len() {
         return [ExecPath {
@@ -391,21 +506,26 @@ priv fn exec_stmts_from(
     }
     let stmt = stmts[idx].clone()
     match stmt {
-        AxiomStmt.Let { name, value, .. } => {
+        VirStmt.Bind { sym_id, value, .. } => {
             let start_len = safety_vcs.len()
             let local_safety = safety_vcs.clone()
-            let val_smt = expr_to_smt_ctx(value, env, check_overflow, mut local_safety, mut call_ctx)
+            let val_smt = vir_expr_to_smt_ctx(value, env, check_overflow, mut local_safety, mut call_ctx)
             let stamped = stamp_path_conds(local_safety, start_len, path_conds)
             let next_env = env.clone()
-            if name != "_discard" {
-                next_env.insert(name, val_smt)
-            }
-            exec_stmts_from(stmts, idx + 1, next_env, path_conds, stamped, check_overflow, mut call_ctx)
+            next_env.insert(sym_id, val_smt)
+            exec_vir_stmts_from(stmts, idx + 1, next_env, path_conds, stamped, check_overflow, mut call_ctx)
         }
-        AxiomStmt.Return { value } => {
+        VirStmt.Discard { value } => {
             let start_len = safety_vcs.len()
             let local_safety = safety_vcs.clone()
-            let val_smt = expr_to_smt_ctx(value, env, check_overflow, mut local_safety, mut call_ctx)
+            let _ = vir_expr_to_smt_ctx(value, env, check_overflow, mut local_safety, mut call_ctx)
+            let stamped = stamp_path_conds(local_safety, start_len, path_conds)
+            exec_vir_stmts_from(stmts, idx + 1, env, path_conds, stamped, check_overflow, mut call_ctx)
+        }
+        VirStmt.Return { value } => {
+            let start_len = safety_vcs.len()
+            let local_safety = safety_vcs.clone()
+            let val_smt = vir_expr_to_smt_ctx(value, env, check_overflow, mut local_safety, mut call_ctx)
             let stamped = stamp_path_conds(local_safety, start_len, path_conds)
             [ExecPath {
                 path_conds: path_conds.clone(),
@@ -415,52 +535,54 @@ priv fn exec_stmts_from(
                 return_val: Option.Some(val_smt),
             }]
         }
-        AxiomStmt.If { cond, then_body, else_body } => {
+        VirStmt.Branch { cond, then_body, else_body } => {
             let start_len = safety_vcs.len()
             let local_safety = safety_vcs.clone()
-            let cond_smt = expr_to_smt_ctx(cond, env, check_overflow, mut local_safety, mut call_ctx)
+            let cond_smt = vir_expr_to_smt_ctx(cond, env, check_overflow, mut local_safety, mut call_ctx)
             let stamped = stamp_path_conds(local_safety, start_len, path_conds)
             let results: Vec<ExecPath> = []
 
             let then_ctx = call_ctx.clone()
             let then_conds = path_conds.clone()
             then_conds.push(cond_smt.clone())
-            let then_paths = exec_stmts_from(then_body, 0, env, then_conds, stamped, check_overflow, mut then_ctx)
+            let then_paths = exec_vir_stmts_from(then_body, 0, env, then_conds, stamped, check_overflow, mut then_ctx)
             for p in then_paths {
                 if p.return_val is Option.Some {
                     results.push(p.clone())
                 } else {
-                    let cont_ctx = CallCtx {
-                        all_specs: call_ctx.all_specs.clone(),
+                    let cont_ctx = VirCallCtx {
+                        vir_specs: call_ctx.vir_specs.clone(),
                         counter: then_ctx.counter,
                         call_decls: p.call_decls.clone(),
                         call_assums: p.call_assums.clone(),
                     }
-                    for cont in exec_stmts_from(stmts, idx + 1, env, p.path_conds, p.safety_vcs, check_overflow, mut cont_ctx) {
+                    for cont in exec_vir_stmts_from(stmts, idx + 1, env, p.path_conds, p.safety_vcs, check_overflow, mut cont_ctx) {
                         results.push(cont.clone())
                     }
                 }
             }
 
             let else_ctx = call_ctx.clone()
+            else_ctx.counter = then_ctx.counter
             let else_conds = path_conds.clone()
             else_conds.push("(not $cond_smt)")
-            let else_paths = exec_stmts_from(else_body, 0, env, else_conds, stamped, check_overflow, mut else_ctx)
+            let else_paths = exec_vir_stmts_from(else_body, 0, env, else_conds, stamped, check_overflow, mut else_ctx)
             for p in else_paths {
                 if p.return_val is Option.Some {
                     results.push(p.clone())
                 } else {
-                    let cont_ctx = CallCtx {
-                        all_specs: call_ctx.all_specs.clone(),
+                    let cont_ctx = VirCallCtx {
+                        vir_specs: call_ctx.vir_specs.clone(),
                         counter: else_ctx.counter,
                         call_decls: p.call_decls.clone(),
                         call_assums: p.call_assums.clone(),
                     }
-                    for cont in exec_stmts_from(stmts, idx + 1, env, p.path_conds, p.safety_vcs, check_overflow, mut cont_ctx) {
+                    for cont in exec_vir_stmts_from(stmts, idx + 1, env, p.path_conds, p.safety_vcs, check_overflow, mut cont_ctx) {
                         results.push(cont.clone())
                     }
                 }
             }
+            call_ctx.counter = else_ctx.counter
             results
         }
     }
@@ -493,7 +615,7 @@ pub fn run_smt2(smt2: str) -> SmtQueryOutcome needs { std.sys.Env, std.sys.Proce
     }
 
     let child = try { std.sys.spawn_stdin(cmd)? } catch {
-        std.sys.IoError { kind, path } => fail AxiomError.Solver { msg: "Failed to spawn SMT solver ($path)" }
+        std.sys.IoError { path, .. } => fail AxiomError.Solver { msg: "Failed to spawn SMT solver ($path)" }
     }
     let write_ok = (try std.sys.PipeChild.write_all(mut child, smt2)).is_ok()
     let out = try { std.sys.PipeChild.close(move child)? } catch {
@@ -551,7 +673,6 @@ pub fn check_validity_smt_timeout(
         }
     }
 
-    // For direct z3 CLI, append (check-sat) and (get-model) only when not using AXIOM_Z3_PY
     let py_opt = std.sys.Env.var("AXIOM_Z3_PY")
     let script = match py_opt {
         Option.Some(py_exe) if py_exe != "" => smt2.clone()
@@ -618,15 +739,6 @@ pub fn check_sat_smt_timeout(
     run_smt2(script)?.sat_status
 }
 
-/// Checks satisfiability of `constraints` (used by SIS consistency checking).
-pub fn check_sat_smt(
-    decls: Vec<(str, str)>,
-    constraints: Vec<str>,
-    force_unknown: bool,
-) -> str needs { std.sys.Env, std.sys.Process } fails { AxiomError } {
-    check_sat_smt_timeout(decls, constraints, 5000u64, force_unknown)?
-}
-
 /// Computes lowercase hex SHA-256 of a UTF-8 string using Blood's native `std.crypto.sha256`.
 pub fn sha256_hex(text: str) -> str {
     let bytes = std.bytes.of_str(text)
@@ -643,7 +755,7 @@ pub fn sha256_hex(text: str) -> str {
     out
 }
 
-/// Generates and verifies all VCs for `fn_ir` with explicit overflow/timeout configuration and stdlib contracts.
+/// Generates and verifies all VCs directly from Typed VIR (`SymbolId`-keyed) with disjoint SMT namespaces.
 priv fn verify_function_configured(
     fn_ir: VerifiedFnIR,
     all_specs: Map<str, FnSpec>,
@@ -651,37 +763,42 @@ priv fn verify_function_configured(
     timeout_ms: u64,
     force_unknown: bool,
 ) -> FunctionVerifyResult needs { std.sys.Env, std.sys.Process } fails { AxiomError } {
-    let merged_specs = stdlib_specs()
+    let vir_specs: Map<str, VirSpec> = Map.new<str, VirSpec>()
+    let stds = stdlib_specs()
+    for name in stds.keys_view() {
+        if stds.lookup(name) is Option.Some(sp) {
+            vir_specs.insert(name.clone(), lower_spec_to_vir(sp)?)
+        }
+    }
     for name in all_specs.keys_view() {
         if all_specs.lookup(name) is Option.Some(sp) {
-            merged_specs.insert(name.clone(), sp)
+            vir_specs.insert(name.clone(), lower_spec_to_vir(sp)?)
         }
     }
 
     let decls: Vec<(str, str)> = []
-    let param_env: Map<str, str> = Map.new<str, str>()
+    let param_env: Map<u64, str> = Map.new<u64, str>()
     let base_assumptions: Vec<str> = []
 
     for p in fn_ir.params {
-        let sv = smt_var(p.name)
+        let sv = smt_sym(p.id)
         decls.push((sv.clone(), smt_sort(p.type_name)))
-        param_env.insert(p.name.clone(), sv.clone())
+        param_env.insert(p.id, sv.clone())
         if p.type_name == "i64" {
             base_assumptions.push(smt_i64_bounds(sv))
         }
     }
 
-    let dummy_safety: Vec<SafetyVc> = []
     let spec_pres: Vec<str> = []
     for r in fn_ir.preconds {
-        spec_pres.push(expr_to_smt(r, param_env, false, mut dummy_safety))
+        spec_pres.push(vir_expr_to_smt_pure(r, param_env))
     }
 
     let obligations: Vec<ObligationResult> = []
 
     // 1. Check impl_preconds are not stronger than spec_preconds
     for i in 0..fn_ir.impl_preconds.len() {
-        let impl_pre = expr_to_smt(fn_ir.impl_preconds[i].clone(), param_env, false, mut dummy_safety)
+        let impl_pre = vir_expr_to_smt_pure(fn_ir.impl_preconds[i].clone(), param_env)
         let assums = base_assumptions.clone()
         for p in spec_pres { assums.push(p.clone()) }
         obligations.push(check_validity_smt_timeout(
@@ -694,9 +811,9 @@ priv fn verify_function_configured(
         )?)
     }
 
-    // 2. Symbolically execute body paths with call-contract composition
-    let root_ctx = CallCtx { all_specs: merged_specs }
-    let paths = exec_stmts_from(fn_ir.body, 0, param_env, [], [], check_overflow, mut root_ctx)
+    // 2. Symbolically execute Typed VIR body with disjoint `ax_call_<n>` symbols
+    let root_ctx = VirCallCtx { vir_specs }
+    let paths = exec_vir_stmts_from(fn_ir.body, 0, param_env, [], [], check_overflow, mut root_ctx)
     for p_idx in 0..paths.len() {
         let path = paths[p_idx].clone()
         let path_decls = decls.clone()
@@ -707,7 +824,6 @@ priv fn verify_function_configured(
         for ca in path.call_assums { path_assums.push(ca.clone()) }
 
         // 2a. Safety VCs (overflow, div-by-zero, callee preconditions)
-        // Use ONLY the path conditions and call assumptions that held BEFORE each VC was emitted!
         for sv in path.safety_vcs {
             let sv_decls = decls.clone()
             for cd in sv.decls_before { sv_decls.push(cd.clone()) }
@@ -725,12 +841,12 @@ priv fn verify_function_configured(
             )?)
         }
 
-        // 2b. Postconditions
+        // 2b. Postconditions (bind RESULT_SYM_ID -> path return term)
         let ret_smt = path.return_val ?? "0"
         let ens_env = param_env.clone()
-        ens_env.insert("result", ret_smt)
+        ens_env.insert(RESULT_SYM_ID, ret_smt)
         for e_idx in 0..fn_ir.postconds.len() {
-            let ens_smt = expr_to_smt(fn_ir.postconds[e_idx].clone(), ens_env, false, mut dummy_safety)
+            let ens_smt = vir_expr_to_smt_pure(fn_ir.postconds[e_idx].clone(), ens_env)
             obligations.push(check_validity_smt_timeout(
                 path_decls,
                 path_assums,
@@ -742,7 +858,6 @@ priv fn verify_function_configured(
         }
     }
 
-    // Aggregate: Refuted > Unknown > Verified
     let overall = VerifyStatus.Verified
     for ob in obligations {
         if ob.status == VerifyStatus.Refuted {

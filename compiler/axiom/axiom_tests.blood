@@ -689,3 +689,88 @@ spec fn inc(x: i64) -> i64
         assert vec_sig == "1bd7aaf74dccd4cb8bdad5936fbdaf45f9f47d6bf49777b56e46d0841d73437ade6e14e331d406ba28525e042a5128479e1b6ccbf2b80cf749f574fc34a7ca0e"
     }
 }
+
+test "axiom: 15 v0.3.3 SymbolId Typed VIR collision immunity, independent VIR interpreter, and structured stage CLI" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live } {
+        // 1. Adversarial collision exploit (`__call_g_1`, `ax_call_1`, `ax_sym_1`) MUST be Refuted
+        let coll_spec = parse_spec("""
+spec fn g(x: i64) -> i64 ensures { result == 0 }
+spec fn f(__call_g_1: i64, ax_call_1: i64) -> i64 ensures { result == __call_g_1 + ax_call_1 + 1 }
+""")?
+        let coll_impl = parse_impl("""
+fn g(x: i64) -> i64 { return 0; }
+fn f(__call_g_1: i64, ax_call_1: i64) -> i64 {
+    let ax_sym_1 = g(__call_g_1);
+    return ax_sym_1 + 1;
+}
+""")?
+        let coll_specs = check_spec_file(coll_spec)?
+        let coll_vir = lower_to_vir(coll_spec, coll_impl)?
+        let vr_coll = verify_function_with_specs(coll_vir[1].clone(), coll_specs, false)?
+        assert vr_coll.status == VerifyStatus.Refuted
+        // No raw user identifier may appear in generated SMT-LIB2 scripts
+        for ob in vr_coll.obligations {
+            assert !ob.smt2.contains("__call_g_1")
+        }
+
+        // 2. Valid shadowed + nested call + truncating div/mod program verifies & matches independent VIR interpreter
+        let ok_spec = parse_spec("""
+spec fn g(x: i64) -> i64 ensures { result == 0 }
+spec fn compute(__call_g_1: i64) -> i64
+    requires { __call_g_1 >= -100 && __call_g_1 <= 100 }
+    ensures { result == (__call_g_1 / 2) + (__call_g_1 % 2) + 1 }
+""")?
+        let ok_impl = parse_impl("""
+fn g(x: i64) -> i64 { return 0; }
+fn compute(__call_g_1: i64) -> i64 {
+    let q = __call_g_1 / 2;
+    let r = __call_g_1 % 2;
+    let z = g(g(__call_g_1));
+    let __call_g_1 = q + r + z;
+    return __call_g_1 + 1;
+}
+""")?
+        let ok_specs = check_spec_file(ok_spec)?
+        let ok_vir = lower_to_vir(ok_spec, ok_impl)?
+        assert verify_function_with_specs(ok_vir[1].clone(), ok_specs, false)?.status == VerifyStatus.Verified
+
+        let vir_map: Map<str, VerifiedFnIR> = Map.new<str, VerifiedFnIR>()
+        for f in ok_vir { vir_map.insert(f.name.clone(), f.clone()) }
+        let eval_res = eval_vir_function(ok_vir[1].clone(), [VirVal.Int { v: -7i64 }], vir_map)
+        let eval_ok = match eval_res {
+            VirEvalOutcome.Ok { val: VirVal.Int { v } } => v == -3i64
+            _ => false
+        }
+        assert eval_ok
+
+        // Verify emitted Blood code uses collision-free `s_<id>` symbols instead of raw user names
+        let entry_spec = parse_spec("""
+spec fn helper(__call_g_1: i64) -> i64 requires { __call_g_1 < i64::MAX } ensures { result == __call_g_1 + 1 }
+spec fn main() -> i64 ensures { result == 42 }
+""")?
+        let entry_impl = parse_impl("""
+fn helper(__call_g_1: i64) -> i64 { return __call_g_1 + 1; }
+fn main() -> i64 { return helper(41); }
+""")?
+        let entry_vir = lower_to_vir(entry_spec, entry_impl)?
+        let emitted = emit_blood_program(entry_vir, "main")?
+        assert !emitted.contains("__call_g_1")
+        assert emitted.contains("s_1: i64")
+
+        // 3. Structured `stage` CLI JSON output
+        std.sys.write_text("st.spec.ax", "spec fn f(x: i64) -> i64 ensures { result == x }\n")?
+        std.sys.write_text("st.impl.ax", "fn f(x: i64) -> i64 { return x; }\n")?
+        std.sys.write_text("bad.impl.ax", "fn f(x: i64) -> i64 { return 9223372036854775808; }\n")?
+        let (st_ok, c_ok) = exec_axiom_cli(["stage", "verify", "st.spec.ax", "st.impl.ax"])
+        assert c_ok == 0u8
+        let dec_ok = std.json.decode<StageOutput>(st_ok.trim())?
+        assert dec_ok.accepted
+        assert dec_ok.status == "Verified"
+
+        let (st_bad, c_bad) = exec_axiom_cli(["stage", "parse-impl", "bad.impl.ax"])
+        assert c_bad == 1u8
+        let dec_bad = std.json.decode<StageOutput>(st_bad.trim())?
+        assert !dec_bad.accepted
+        assert dec_bad.error_kind == "ParseError"
+    }
+}

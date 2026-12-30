@@ -1,4 +1,14 @@
-"""Verification Condition (VC) generator and Z3 SMT solver engine."""
+"""Verification Condition (VC) generator and Z3 SMT solver engine.
+
+Operates on Independent Typed VIR (`VirExpr` / `VirStmt` with unique integer
+`SymbolId`s) and guarantees structurally disjoint SMT namespaces:
+  - Source VIR symbols (`VirSymbol.id`)  -> `ax_sym_<id>`
+  - Generated fresh call results         -> `ax_call_<counter>`
+  - SIS standalone spec variables        -> `ax_p_<name>`
+
+Raw user identifier strings are NEVER used as Z3 symbol identities, eliminating
+the class of symbolic variable collision bugs by construction.
+"""
 
 from __future__ import annotations
 
@@ -15,16 +25,44 @@ from .ast_nodes import (
     Expr,
     FnSpec,
     IfExpr,
-    IfStmt,
     IntLit,
-    LetStmt,
-    ReturnStmt,
-    Stmt,
     UnaryOp,
     Var,
 )
 from .parser import I64_MAX, I64_MIN
-from .vir import VerifiedFnIR
+from .vir import (
+    RESULT_SYM_ID,
+    VerifiedFnIR,
+    VirBind,
+    VirBoolNot,
+    VirBranch,
+    VirCall,
+    VirCheckedAdd,
+    VirCheckedMul,
+    VirCheckedNeg,
+    VirCheckedSub,
+    VirCheckedTruncDiv,
+    VirCheckedTruncMod,
+    VirConstBool,
+    VirConstI64,
+    VirDiscard,
+    VirEq,
+    VirExpr,
+    VirGe,
+    VirGt,
+    VirImplies,
+    VirLe,
+    VirLt,
+    VirNe,
+    VirReturn,
+    VirSelect,
+    VirShortAnd,
+    VirShortOr,
+    VirSpec,
+    VirStmt,
+    VirVar,
+    lower_spec_to_vir,
+)
 
 
 class VerifyStatus(StrEnum):
@@ -55,12 +93,22 @@ def z3_version_string() -> str:
     return f"z3-{z3.get_version_string()}"
 
 
-def _make_var(name: str, type_name: str) -> z3.ExprRef:
+def _make_smt_const(smt_name: str, type_name: str) -> z3.ExprRef:
     if type_name == "i64":
-        return z3.Int(name)
+        return z3.Int(smt_name)
     if type_name == "bool":
-        return z3.Bool(name)
+        return z3.Bool(smt_name)
     raise ValueError(f"Unsupported Z3 type: {type_name}")
+
+
+def _make_sym_var(sym_id: int, type_name: str) -> z3.ExprRef:
+    """Creates a Z3 constant in the disjoint `ax_sym_<id>` namespace for a VIR symbol."""
+    return _make_smt_const(f"ax_sym_{sym_id}", type_name)
+
+
+def _make_var(name: str, type_name: str) -> z3.ExprRef:
+    """Creates a namespaced Z3 constant (`ax_p_<name>`) for standalone SIS spec checks."""
+    return _make_smt_const(f"ax_p_{name}", type_name)
 
 
 def i64_bounds(var: z3.ArithRef) -> z3.BoolRef:
@@ -83,13 +131,14 @@ def _extract_model(model: z3.ModelRef, sym_vars: dict[str, z3.ExprRef]) -> dict[
 
 
 class _SymExecState:
-    def __init__(self, all_specs: dict[str, FnSpec]) -> None:
-        self.all_specs = all_specs
+    def __init__(self, vir_specs: dict[str, VirSpec]) -> None:
+        self.vir_specs = vir_specs
         self._call_counter = 0
 
-    def fresh_call_var(self, callee: str, ret_type: str) -> z3.ExprRef:
+    def fresh_call_var(self, ret_type: str) -> z3.ExprRef:
+        """Allocates a fresh call-result constant in the disjoint `ax_call_<n>` namespace."""
         self._call_counter += 1
-        return _make_var(f"__call_{callee}_{self._call_counter}", ret_type)
+        return _make_smt_const(f"ax_call_{self._call_counter}", ret_type)
 
 
 def trunc_div(a: z3.ArithRef, b: z3.ArithRef) -> z3.ArithRef:
@@ -114,16 +163,14 @@ class _SafetyObligation:
     path_conds_before: tuple[z3.BoolRef, ...] = ()
 
 
+# --- Standalone AST expression translation (for SIS consistency & refinement on specs) ---
+
+
 def expr_to_z3(
     expr: Expr,
     env: dict[str, z3.ExprRef],
-    *,
-    check_overflow: bool = False,
-    safety_vcs: list[_SafetyObligation] | None = None,
-    assumptions: list[z3.BoolRef] | None = None,
-    exec_state: _SymExecState | None = None,
 ) -> z3.ExprRef:
-    """Translates an Axiom Expr into a Z3 expression, optionally recording safety VCs."""
+    """Translates a mathematical spec AST Expr (no calls/overflow traps) into Z3."""
     if isinstance(expr, IntLit):
         return z3.IntVal(expr.value)
     if isinstance(expr, BoolLit):
@@ -131,106 +178,25 @@ def expr_to_z3(
     if isinstance(expr, Var):
         return env[expr.name]
     if isinstance(expr, UnaryOp):
-        v = expr_to_z3(
-            expr.operand,
-            env,
-            check_overflow=check_overflow,
-            safety_vcs=safety_vcs,
-            assumptions=assumptions,
-            exec_state=exec_state,
-        )
+        v = expr_to_z3(expr.operand, env)
         if expr.op == "-":
-            res = -v
-            if check_overflow and safety_vcs is not None:
-                snap = tuple(assumptions) if assumptions else ()
-                safety_vcs.append(_SafetyObligation("negation_overflow", i64_bounds(res), snap))
-            return res
+            return -v
         if expr.op == "!":
             return z3.Not(v)
         raise ValueError(f"Unknown unary op: {expr.op}")
     if isinstance(expr, BinaryOp):
-        # Short-circuit logical operators guard RHS safety VCs and call assumptions
-        if expr.op in ("&&", "||", "=>"):
-            lhs = expr_to_z3(
-                expr.left,
-                env,
-                check_overflow=check_overflow,
-                safety_vcs=safety_vcs,
-                assumptions=assumptions,
-                exec_state=exec_state,
-            )
-            guard = z3.Not(lhs) if expr.op == "||" else lhs
-            r_vcs: list[_SafetyObligation] = []
-            r_assums = list(assumptions) if assumptions is not None else None
-            pre_len = len(r_assums) if r_assums is not None else 0
-            rhs = expr_to_z3(
-                expr.right,
-                env,
-                check_overflow=check_overflow,
-                safety_vcs=r_vcs,
-                assumptions=r_assums,
-                exec_state=exec_state,
-            )
-            if assumptions is not None and r_assums is not None:
-                for a in r_assums[pre_len:]:
-                    assumptions.append(z3.Implies(guard, a))
-            if safety_vcs is not None:
-                for sv in r_vcs:
-                    safety_vcs.append(
-                        _SafetyObligation(sv.label, z3.Implies(guard, sv.goal), sv.assumptions_before)
-                    )
-            if expr.op == "&&":
-                return z3.And(lhs, rhs)
-            if expr.op == "||":
-                return z3.Or(lhs, rhs)
-            return z3.Implies(lhs, rhs)
-
-        lhs = expr_to_z3(
-            expr.left,
-            env,
-            check_overflow=check_overflow,
-            safety_vcs=safety_vcs,
-            assumptions=assumptions,
-            exec_state=exec_state,
-        )
-        rhs = expr_to_z3(
-            expr.right,
-            env,
-            check_overflow=check_overflow,
-            safety_vcs=safety_vcs,
-            assumptions=assumptions,
-            exec_state=exec_state,
-        )
+        lhs = expr_to_z3(expr.left, env)
+        rhs = expr_to_z3(expr.right, env)
         op = expr.op
-        snap = tuple(assumptions) if assumptions else ()
         if op == "+":
-            res = lhs + rhs
-            if check_overflow and safety_vcs is not None:
-                safety_vcs.append(_SafetyObligation("add_overflow", i64_bounds(res), snap))
-            return res
+            return lhs + rhs
         if op == "-":
-            res = lhs - rhs
-            if check_overflow and safety_vcs is not None:
-                safety_vcs.append(_SafetyObligation("sub_overflow", i64_bounds(res), snap))
-            return res
+            return lhs - rhs
         if op == "*":
-            res = lhs * rhs
-            if check_overflow and safety_vcs is not None:
-                safety_vcs.append(_SafetyObligation("mul_overflow", i64_bounds(res), snap))
-            return res
+            return lhs * rhs
         if op == "/":
-            if check_overflow and safety_vcs is not None:
-                safety_vcs.append(_SafetyObligation("div_by_zero", rhs != 0, snap))
-                safety_vcs.append(
-                    _SafetyObligation("div_overflow", z3.Not(z3.And(lhs == I64_MIN, rhs == -1)), snap)
-                )
             return trunc_div(lhs, rhs)
         if op == "%":
-            if check_overflow and safety_vcs is not None:
-                safety_vcs.append(_SafetyObligation("mod_by_zero", rhs != 0, snap))
-                safety_vcs.append(
-                    _SafetyObligation("mod_overflow", z3.Not(z3.And(lhs == I64_MIN, rhs == -1)), snap)
-                )
             return trunc_mod(lhs, rhs)
         if op == "==":
             return lhs == rhs
@@ -252,7 +218,169 @@ def expr_to_z3(
             return z3.Implies(lhs, rhs)
         raise ValueError(f"Unknown binary op: {op}")
     if isinstance(expr, IfExpr):
-        c = expr_to_z3(
+        return z3.If(
+            expr_to_z3(expr.cond, env),
+            expr_to_z3(expr.then_expr, env),
+            expr_to_z3(expr.else_expr, env),
+        )
+    if isinstance(expr, CallExpr):
+        raise ValueError(f"Function call {expr.callee!r} is not permitted in spec expressions")
+    raise ValueError(f"Unsupported expression: {type(expr).__name__}")
+
+
+# --- Typed VIR -> Z3 Translation (SymbolId-keyed, Disjoint Namespaces) ---
+
+
+def vir_expr_to_z3(
+    expr: VirExpr,
+    env: dict[int, z3.ExprRef],
+    *,
+    check_overflow: bool = False,
+    safety_vcs: list[_SafetyObligation] | None = None,
+    assumptions: list[z3.BoolRef] | None = None,
+    exec_state: _SymExecState | None = None,
+) -> z3.ExprRef:
+    """Translates a Typed VIR expression into Z3, indexing variables solely by SymbolId."""
+    if isinstance(expr, VirConstI64):
+        return z3.IntVal(expr.value)
+    if isinstance(expr, VirConstBool):
+        return z3.BoolVal(expr.value)
+    if isinstance(expr, VirVar):
+        return env[expr.sym_id]
+    if isinstance(expr, VirCheckedNeg):
+        v = vir_expr_to_z3(
+            expr.operand,
+            env,
+            check_overflow=check_overflow,
+            safety_vcs=safety_vcs,
+            assumptions=assumptions,
+            exec_state=exec_state,
+        )
+        res = -v
+        if check_overflow and safety_vcs is not None:
+            snap = tuple(assumptions) if assumptions else ()
+            safety_vcs.append(_SafetyObligation("negation_overflow", i64_bounds(res), snap))
+        return res
+    if isinstance(expr, VirBoolNot):
+        return z3.Not(
+            vir_expr_to_z3(
+                expr.operand,
+                env,
+                check_overflow=check_overflow,
+                safety_vcs=safety_vcs,
+                assumptions=assumptions,
+                exec_state=exec_state,
+            )
+        )
+    if isinstance(expr, (VirShortAnd, VirShortOr, VirImplies)):
+        lhs = vir_expr_to_z3(
+            expr.left,
+            env,
+            check_overflow=check_overflow,
+            safety_vcs=safety_vcs,
+            assumptions=assumptions,
+            exec_state=exec_state,
+        )
+        guard = z3.Not(lhs) if isinstance(expr, VirShortOr) else lhs
+        r_vcs: list[_SafetyObligation] = []
+        r_assums = list(assumptions) if assumptions is not None else None
+        pre_len = len(r_assums) if r_assums is not None else 0
+        rhs = vir_expr_to_z3(
+            expr.right,
+            env,
+            check_overflow=check_overflow,
+            safety_vcs=r_vcs,
+            assumptions=r_assums,
+            exec_state=exec_state,
+        )
+        if assumptions is not None and r_assums is not None:
+            for a in r_assums[pre_len:]:
+                assumptions.append(z3.Implies(guard, a))
+        if safety_vcs is not None:
+            for sv in r_vcs:
+                safety_vcs.append(
+                    _SafetyObligation(sv.label, z3.Implies(guard, sv.goal), sv.assumptions_before)
+                )
+        if isinstance(expr, VirShortAnd):
+            return z3.And(lhs, rhs)
+        if isinstance(expr, VirShortOr):
+            return z3.Or(lhs, rhs)
+        return z3.Implies(lhs, rhs)
+    if isinstance(
+        expr,
+        (
+            VirCheckedAdd,
+            VirCheckedSub,
+            VirCheckedMul,
+            VirCheckedTruncDiv,
+            VirCheckedTruncMod,
+            VirEq,
+            VirNe,
+            VirLt,
+            VirLe,
+            VirGt,
+            VirGe,
+        ),
+    ):
+        lhs = vir_expr_to_z3(
+            expr.left,
+            env,
+            check_overflow=check_overflow,
+            safety_vcs=safety_vcs,
+            assumptions=assumptions,
+            exec_state=exec_state,
+        )
+        rhs = vir_expr_to_z3(
+            expr.right,
+            env,
+            check_overflow=check_overflow,
+            safety_vcs=safety_vcs,
+            assumptions=assumptions,
+            exec_state=exec_state,
+        )
+        snap = tuple(assumptions) if assumptions else ()
+        if isinstance(expr, VirCheckedAdd):
+            res = lhs + rhs
+            if check_overflow and safety_vcs is not None:
+                safety_vcs.append(_SafetyObligation("add_overflow", i64_bounds(res), snap))
+            return res
+        if isinstance(expr, VirCheckedSub):
+            res = lhs - rhs
+            if check_overflow and safety_vcs is not None:
+                safety_vcs.append(_SafetyObligation("sub_overflow", i64_bounds(res), snap))
+            return res
+        if isinstance(expr, VirCheckedMul):
+            res = lhs * rhs
+            if check_overflow and safety_vcs is not None:
+                safety_vcs.append(_SafetyObligation("mul_overflow", i64_bounds(res), snap))
+            return res
+        if isinstance(expr, VirCheckedTruncDiv):
+            if check_overflow and safety_vcs is not None:
+                safety_vcs.append(_SafetyObligation("div_by_zero", rhs != 0, snap))
+                safety_vcs.append(
+                    _SafetyObligation("div_overflow", z3.Not(z3.And(lhs == I64_MIN, rhs == -1)), snap)
+                )
+            return trunc_div(lhs, rhs)
+        if isinstance(expr, VirCheckedTruncMod):
+            if check_overflow and safety_vcs is not None:
+                safety_vcs.append(_SafetyObligation("mod_by_zero", rhs != 0, snap))
+                safety_vcs.append(
+                    _SafetyObligation("mod_overflow", z3.Not(z3.And(lhs == I64_MIN, rhs == -1)), snap)
+                )
+            return trunc_mod(lhs, rhs)
+        if isinstance(expr, VirEq):
+            return lhs == rhs
+        if isinstance(expr, VirNe):
+            return lhs != rhs
+        if isinstance(expr, VirLt):
+            return lhs < rhs
+        if isinstance(expr, VirLe):
+            return lhs <= rhs
+        if isinstance(expr, VirGt):
+            return lhs > rhs
+        return lhs >= rhs
+    if isinstance(expr, VirSelect):
+        c = vir_expr_to_z3(
             expr.cond,
             env,
             check_overflow=check_overflow,
@@ -265,7 +393,7 @@ def expr_to_z3(
         t_assums = list(assumptions) if assumptions is not None else None
         e_assums = list(assumptions) if assumptions is not None else None
         base_len = len(assumptions) if assumptions is not None else 0
-        t = expr_to_z3(
+        t = vir_expr_to_z3(
             expr.then_expr,
             env,
             check_overflow=check_overflow,
@@ -273,7 +401,7 @@ def expr_to_z3(
             assumptions=t_assums,
             exec_state=exec_state,
         )
-        e = expr_to_z3(
+        e = vir_expr_to_z3(
             expr.else_expr,
             env,
             check_overflow=check_overflow,
@@ -292,12 +420,12 @@ def expr_to_z3(
             for sv in e_vcs:
                 safety_vcs.append(_SafetyObligation(sv.label, z3.Implies(z3.Not(c), sv.goal), sv.assumptions_before))
         return z3.If(c, t, e)
-    if isinstance(expr, CallExpr):
-        if exec_state is None or expr.callee not in exec_state.all_specs:
+    if isinstance(expr, VirCall):
+        if exec_state is None or expr.callee not in exec_state.vir_specs:
             raise ValueError(f"Cannot symbolize call to unknown function {expr.callee!r}")
-        callee_spec = exec_state.all_specs[expr.callee]
+        callee_spec = exec_state.vir_specs[expr.callee]
         arg_vals = [
-            expr_to_z3(
+            vir_expr_to_z3(
                 arg,
                 env,
                 check_overflow=check_overflow,
@@ -307,24 +435,29 @@ def expr_to_z3(
             )
             for arg in expr.args
         ]
-        callee_env = {p.name: v for p, v in zip(callee_spec.params, arg_vals, strict=True)}
-        # Caller must establish callee's preconditions (using only assumptions prior to this call)
+        callee_env: dict[int, z3.ExprRef] = {
+            p.id: v for p, v in zip(callee_spec.params, arg_vals, strict=True)
+        }
         if safety_vcs is not None:
             snap = tuple(assumptions) if assumptions else ()
             for idx, req in enumerate(callee_spec.requires):
                 safety_vcs.append(
-                    _SafetyObligation(f"call_{callee_spec.name}_pre_{idx}", expr_to_z3(req, callee_env), snap)
+                    _SafetyObligation(
+                        f"call_{callee_spec.name}_pre_{idx}",
+                        vir_expr_to_z3(req, callee_env),
+                        snap,
+                    )
                 )
-        res_var = exec_state.fresh_call_var(callee_spec.name, callee_spec.ret_type)
-        callee_env["result"] = res_var
+        res_var = exec_state.fresh_call_var(callee_spec.ret_type)
+        callee_env[RESULT_SYM_ID] = res_var
         if assumptions is not None:
             if callee_spec.ret_type == "i64":
                 assumptions.append(i64_bounds(res_var))
             for ens in callee_spec.ensures:
-                assumptions.append(expr_to_z3(ens, callee_env))
+                assumptions.append(vir_expr_to_z3(ens, callee_env))
         return res_var
 
-    raise ValueError(f"Unsupported expression: {type(expr).__name__}")
+    raise ValueError(f"Unsupported VIR expression: {type(expr).__name__}")
 
 
 @dataclass
@@ -345,9 +478,9 @@ def _stamp_path_conds(
     return out
 
 
-def _exec_stmts(
-    stmts: tuple[Stmt, ...],
-    env: dict[str, z3.ExprRef],
+def _exec_vir_stmts(
+    stmts: tuple[VirStmt, ...],
+    env: dict[int, z3.ExprRef],
     path_conds: list[z3.BoolRef],
     assumptions: list[z3.BoolRef],
     safety_vcs: list[_SafetyObligation],
@@ -359,11 +492,11 @@ def _exec_stmts(
     stmt = stmts[0]
     rest = stmts[1:]
 
-    if isinstance(stmt, LetStmt):
+    if isinstance(stmt, VirBind):
         start_len = len(safety_vcs)
         local_safety = list(safety_vcs)
         local_assumptions = list(assumptions)
-        val = expr_to_z3(
+        val = vir_expr_to_z3(
             stmt.value,
             env,
             check_overflow=True,
@@ -373,15 +506,29 @@ def _exec_stmts(
         )
         stamped = _stamp_path_conds(local_safety, start_len, path_conds)
         new_env = dict(env)
-        if stmt.name != "_discard":
-            new_env[stmt.name] = val
-        return _exec_stmts(rest, new_env, path_conds, local_assumptions, stamped, exec_state)
+        new_env[stmt.sym_id] = val
+        return _exec_vir_stmts(rest, new_env, path_conds, local_assumptions, stamped, exec_state)
 
-    if isinstance(stmt, ReturnStmt):
+    if isinstance(stmt, VirDiscard):
         start_len = len(safety_vcs)
         local_safety = list(safety_vcs)
         local_assumptions = list(assumptions)
-        val = expr_to_z3(
+        vir_expr_to_z3(
+            stmt.value,
+            env,
+            check_overflow=True,
+            safety_vcs=local_safety,
+            assumptions=local_assumptions,
+            exec_state=exec_state,
+        )
+        stamped = _stamp_path_conds(local_safety, start_len, path_conds)
+        return _exec_vir_stmts(rest, env, path_conds, local_assumptions, stamped, exec_state)
+
+    if isinstance(stmt, VirReturn):
+        start_len = len(safety_vcs)
+        local_safety = list(safety_vcs)
+        local_assumptions = list(assumptions)
+        val = vir_expr_to_z3(
             stmt.value,
             env,
             check_overflow=True,
@@ -392,11 +539,11 @@ def _exec_stmts(
         stamped = _stamp_path_conds(local_safety, start_len, path_conds)
         return [_ExecPath(path_conds, local_assumptions, stamped, val)]
 
-    if isinstance(stmt, IfStmt):
+    if isinstance(stmt, VirBranch):
         start_len = len(safety_vcs)
         local_safety = list(safety_vcs)
         local_assumptions = list(assumptions)
-        cond = expr_to_z3(
+        cond = vir_expr_to_z3(
             stmt.cond,
             env,
             check_overflow=True,
@@ -406,8 +553,7 @@ def _exec_stmts(
         )
         stamped = _stamp_path_conds(local_safety, start_len, path_conds)
         results: list[_ExecPath] = []
-        # Then branch
-        then_paths = _exec_stmts(
+        then_paths = _exec_vir_stmts(
             stmt.then_body,
             dict(env),
             [*path_conds, cond],
@@ -420,10 +566,9 @@ def _exec_stmts(
                 results.append(p)
             else:
                 results.extend(
-                    _exec_stmts(rest, dict(env), p.path_conds, p.assumptions, p.safety_vcs, exec_state)
+                    _exec_vir_stmts(rest, dict(env), p.path_conds, p.assumptions, p.safety_vcs, exec_state)
                 )
-        # Else branch
-        else_paths = _exec_stmts(
+        else_paths = _exec_vir_stmts(
             stmt.else_body,
             dict(env),
             [*path_conds, z3.Not(cond)],
@@ -436,11 +581,11 @@ def _exec_stmts(
                 results.append(p)
             else:
                 results.extend(
-                    _exec_stmts(rest, dict(env), p.path_conds, p.assumptions, p.safety_vcs, exec_state)
+                    _exec_vir_stmts(rest, dict(env), p.path_conds, p.assumptions, p.safety_vcs, exec_state)
                 )
         return results
 
-    raise ValueError(f"Unsupported statement: {type(stmt).__name__}")
+    raise ValueError(f"Unsupported VIR statement: {type(stmt).__name__}")
 
 
 def _collect_uninterpreted_consts(expr: z3.ExprRef, out: dict[str, str]) -> None:
@@ -536,42 +681,47 @@ def verify_function(
     timeout_ms: int = 5000,
     force_unknown: bool = False,
 ) -> FunctionVerifyResult:
-    """Generates VCs for a VerifiedFnIR and verifies them using Z3."""
-    param_vars: dict[str, z3.ExprRef] = {
-        p.name: _make_var(p.name, p.type_name) for p in fn_ir.params
+    """Generates VCs directly from Typed VIR (`SymbolId`-keyed) and verifies them with Z3."""
+    vir_specs: dict[str, VirSpec] = {name: lower_spec_to_vir(sp) for name, sp in all_specs.items()}
+
+    # Disjoint SMT symbols (`ax_sym_<id>`) keyed by SymbolId; separate map for counterexample display.
+    param_by_id: dict[int, z3.ExprRef] = {
+        p.id: _make_sym_var(p.id, p.type_name) for p in fn_ir.params
     }
+    display_vars: dict[str, z3.ExprRef] = {
+        p.source_name: param_by_id[p.id] for p in fn_ir.params
+    }
+
     base_assumptions: list[z3.BoolRef] = []
     for p in fn_ir.params:
         if p.type_name == "i64":
-            base_assumptions.append(i64_bounds(param_vars[p.name]))
+            base_assumptions.append(i64_bounds(param_by_id[p.id]))
 
-    spec_pre_exprs = [expr_to_z3(req, param_vars) for req in fn_ir.requires]
+    spec_pre_exprs = [vir_expr_to_z3(req, param_by_id) for req in fn_ir.requires]
     obligations: list[ObligationResult] = []
 
-    # 1. If implementation declared its own requires, verify spec_pre => impl_pre
-    #    (An implementation must never demand a stronger precondition than the approved spec!)
+    # 1. Verify impl_requires is not stronger than spec_requires
     for idx, impl_req in enumerate(fn_ir.impl_requires):
-        impl_pre_z3 = expr_to_z3(impl_req, param_vars)
+        impl_pre_z3 = vir_expr_to_z3(impl_req, param_by_id)
         obligations.append(
             check_validity(
                 base_assumptions + spec_pre_exprs,
                 impl_pre_z3,
-                param_vars,
+                display_vars,
                 f"impl_precondition_not_stronger_{idx}",
                 timeout_ms=timeout_ms,
                 force_unknown=force_unknown,
             )
         )
 
-    # 2. Symbolically execute body
-    exec_state = _SymExecState(all_specs)
-    paths = _exec_stmts(fn_ir.body, dict(param_vars), [], [], [], exec_state)
+    # 2. Symbolically execute Typed VIR body
+    exec_state = _SymExecState(vir_specs)
+    paths = _exec_vir_stmts(fn_ir.body, dict(param_by_id), [], [], [], exec_state)
 
     for p_idx, path in enumerate(paths):
         path_assumptions = base_assumptions + spec_pre_exprs + path.path_conds + path.assumptions
 
         # 2a. Safety VCs (overflow, div-by-zero, callee preconditions)
-        # Use ONLY path conditions and assumptions established prior to each safety VC!
         for sv in path.safety_vcs:
             sv_assumptions = (
                 base_assumptions
@@ -583,32 +733,31 @@ def verify_function(
                 check_validity(
                     sv_assumptions,
                     sv.goal,
-                    param_vars,
+                    display_vars,
                     f"path{p_idx}_{sv.label}",
                     timeout_ms=timeout_ms,
                     force_unknown=force_unknown,
                 )
             )
 
-        # 2b. Postconditions
+        # 2b. Postconditions (bind RESULT_SYM_ID -> path.return_val)
         if path.return_val is None:
             raise RuntimeError(f"Internal VC error: path {p_idx} of {fn_ir.name!r} has no return value")
-        ens_env = dict(param_vars)
-        ens_env["result"] = path.return_val
+        ens_env = dict(param_by_id)
+        ens_env[RESULT_SYM_ID] = path.return_val
         for e_idx, ens in enumerate(fn_ir.ensures):
-            ens_z3 = expr_to_z3(ens, ens_env)
+            ens_z3 = vir_expr_to_z3(ens, ens_env)
             obligations.append(
                 check_validity(
                     path_assumptions,
                     ens_z3,
-                    param_vars,
+                    display_vars,
                     f"path{p_idx}_postcondition_{e_idx}",
                     timeout_ms=timeout_ms,
                     force_unknown=force_unknown,
                 )
             )
 
-    # Aggregate status: REFUTED > UNKNOWN > VERIFIED
     overall = VerifyStatus.VERIFIED
     for ob in obligations:
         if ob.status == VerifyStatus.REFUTED:
@@ -617,7 +766,6 @@ def verify_function(
         if ob.status == VerifyStatus.UNKNOWN:
             overall = VerifyStatus.UNKNOWN
 
-    # Compute canonical VC hash over all generated SMT-LIB2 scripts
     hasher = hashlib.sha256()
     for ob in obligations:
         hasher.update(ob.label.encode("utf-8"))

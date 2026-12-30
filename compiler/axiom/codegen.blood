@@ -1,11 +1,18 @@
-/// Verified Axiom -> Blood lowering and native executable build driver (`blood axiom build`).
+/// Verified Axiom Typed VIR -> Blood lowering and native executable build driver (`blood axiom build`).
 ///
-/// Only called after the SIS approval gate, consistency checks, VIR type/effect checks,
-/// and Z3 formal verification have ALL succeeded (fail-closed).
+/// Lowers independent Typed VIR (`VirExpr`/`VirStmt` keyed by unique `SymbolId`s) into
+/// collision-free Blood code (`s_<sym_id>`), eliminating source-identifier shadowing or
+/// keyword collisions in emitted code.
 namespace blood.axiom;
 
 priv fn blood_type(t: str) -> str {
     if t == "bool" { "bool" } else { "i64" }
+}
+
+priv fn blood_sym_name(sym_id: u64) -> str {
+    let s: str = ""
+    std.text.push_u64(mut s, sym_id)
+    "s_$s"
 }
 
 priv fn blood_int_lit(v: i64) -> str {
@@ -17,26 +24,33 @@ priv fn blood_int_lit(v: i64) -> str {
     "${s}i64"
 }
 
-priv fn emit_expr(expr: AxiomExpr) -> str {
+priv fn emit_vir_expr(expr: VirExpr) -> str {
     match expr {
-        AxiomExpr.IntLit { value } => blood_int_lit(value)
-        AxiomExpr.BoolLit { value } => if value { "true" } else { "false" }
-        AxiomExpr.Var { name } => "v_$name"
-        AxiomExpr.Unary { op, operand } => "($op${emit_expr(operand)})"
-        AxiomExpr.Binary { op, left, right } => {
-            let l = emit_expr(left)
-            let r = emit_expr(right)
-            if op == "=>" {
-                return "((!$l) || $r)"
-            }
-            "($l $op $r)"
+        VirExpr.ConstI64 { value } => blood_int_lit(value)
+        VirExpr.ConstBool { value } => if value { "true" } else { "false" }
+        VirExpr.Var { sym_id, .. } => blood_sym_name(sym_id)
+        VirExpr.CheckedNeg { operand } => "(-${emit_vir_expr(operand)})"
+        VirExpr.BoolNot { operand } => "(!${emit_vir_expr(operand)})"
+        VirExpr.CheckedAdd { left, right } => "(${emit_vir_expr(left)} + ${emit_vir_expr(right)})"
+        VirExpr.CheckedSub { left, right } => "(${emit_vir_expr(left)} - ${emit_vir_expr(right)})"
+        VirExpr.CheckedMul { left, right } => "(${emit_vir_expr(left)} * ${emit_vir_expr(right)})"
+        VirExpr.CheckedTruncDiv { left, right } => "(${emit_vir_expr(left)} / ${emit_vir_expr(right)})"
+        VirExpr.CheckedTruncMod { left, right } => "(${emit_vir_expr(left)} % ${emit_vir_expr(right)})"
+        VirExpr.Eq { left, right } => "(${emit_vir_expr(left)} == ${emit_vir_expr(right)})"
+        VirExpr.Ne { left, right } => "(${emit_vir_expr(left)} != ${emit_vir_expr(right)})"
+        VirExpr.Lt { left, right } => "(${emit_vir_expr(left)} < ${emit_vir_expr(right)})"
+        VirExpr.Le { left, right } => "(${emit_vir_expr(left)} <= ${emit_vir_expr(right)})"
+        VirExpr.Gt { left, right } => "(${emit_vir_expr(left)} > ${emit_vir_expr(right)})"
+        VirExpr.Ge { left, right } => "(${emit_vir_expr(left)} >= ${emit_vir_expr(right)})"
+        VirExpr.ShortAnd { left, right } => "(${emit_vir_expr(left)} && ${emit_vir_expr(right)})"
+        VirExpr.ShortOr { left, right } => "(${emit_vir_expr(left)} || ${emit_vir_expr(right)})"
+        VirExpr.Implies { left, right } => "((!${emit_vir_expr(left)}) || ${emit_vir_expr(right)})"
+        VirExpr.Select { cond, then_expr, else_expr, .. } => {
+            "(if ${emit_vir_expr(cond)} { ${emit_vir_expr(then_expr)} } else { ${emit_vir_expr(else_expr)} })"
         }
-        AxiomExpr.IfExpr { cond, then_expr, else_expr } => {
-            "(if ${emit_expr(cond)} { ${emit_expr(then_expr)} } else { ${emit_expr(else_expr)} })"
-        }
-        AxiomExpr.Call { callee, args } => {
+        VirExpr.Call { callee, args, .. } => {
             let parts: Vec<str> = []
-            for a in args { parts.push(emit_expr(a)) }
+            for a in args { parts.push(emit_vir_expr(a)) }
             "ax_$callee(${std.text.join(parts, ", ")})"
         }
     }
@@ -48,32 +62,28 @@ priv fn emit_indent(depth: u64) -> str {
     out
 }
 
-priv fn emit_stmts(stmts: Vec<AxiomStmt>, depth: u64, mut lines: Vec<str>) {
+priv fn emit_vir_stmts(stmts: Vec<VirStmt>, depth: u64, mut lines: Vec<str>) {
     let pad = emit_indent(depth)
     for stmt in stmts {
         match stmt {
-            AxiomStmt.Let { name, type_name, value } => {
-                let expr_s = emit_expr(value)
-                if name == "_discard" {
-                    lines.push("${pad}let _ = $expr_s")
-                } else {
-                    match type_name {
-                        Option.Some(t) => lines.push("${pad}let v_$name: ${blood_type(t)} = $expr_s")
-                        Option.None => lines.push("${pad}let v_$name = $expr_s")
-                    }
-                }
+            VirStmt.Bind { sym_id, type_name, value } => {
+                let expr_s = emit_vir_expr(value)
+                lines.push("${pad}let ${blood_sym_name(sym_id)}: ${blood_type(type_name)} = $expr_s")
             }
-            AxiomStmt.If { cond, then_body, else_body } => {
-                lines.push("${pad}if ${emit_expr(cond)} {")
-                emit_stmts(then_body, depth + 1, mut lines)
+            VirStmt.Discard { value } => {
+                lines.push("${pad}let _ = ${emit_vir_expr(value)}")
+            }
+            VirStmt.Branch { cond, then_body, else_body } => {
+                lines.push("${pad}if ${emit_vir_expr(cond)} {")
+                emit_vir_stmts(then_body, depth + 1, mut lines)
                 if else_body.len() > 0 {
                     lines.push("${pad}} else {")
-                    emit_stmts(else_body, depth + 1, mut lines)
+                    emit_vir_stmts(else_body, depth + 1, mut lines)
                 }
                 lines.push("${pad}}")
             }
-            AxiomStmt.Return { value } => {
-                lines.push("${pad}return ${emit_expr(value)}")
+            VirStmt.Return { value } => {
+                lines.push("${pad}return ${emit_vir_expr(value)}")
             }
         }
     }
@@ -118,7 +128,7 @@ pub fn emit_blood_program(
     }
 
     let lines: Vec<str> = []
-    lines.push("/// Generated by Axiom v0.2 verified compiler (`blood axiom build`).")
+    lines.push("/// Generated by Axiom v0.3 verified compiler (`blood axiom build`) from Typed VIR.")
     lines.push("namespace axiom_out;")
     lines.push("")
     lines.push(emit_stdlib_blood_helpers())
@@ -127,11 +137,11 @@ pub fn emit_blood_program(
     for f in vir_fns {
         let params: Vec<str> = []
         for p in f.params {
-            params.push("v_${p.name}: ${blood_type(p.type_name)}")
+            params.push("${blood_sym_name(p.id)}: ${blood_type(p.type_name)}")
         }
         let needs_s = blood_needs_clause(f.impl_effects)
         lines.push("priv fn ax_${f.name}(${std.text.join(params, ", ")}) -> ${blood_type(f.ret_type)}$needs_s {")
-        emit_stmts(f.body, 1, mut lines)
+        emit_vir_stmts(f.body, 1, mut lines)
         lines.push("}")
         lines.push("")
     }
@@ -159,7 +169,6 @@ priv fn resolve_blood_compiler() -> str needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Env.var("AXIOM_BLOOD_BIN") is Option.Some(b) {
         if b != "" { return b }
     }
-    // Check standard local Blood toolchain paths relative to caller cwd (accounting for 1-level stage dir)
     if std.sys.Fs.exists(".blood-bin/bin/blood.exe") ?? false {
         return "..\\.blood-bin\\bin\\blood.exe"
     }

@@ -31,7 +31,12 @@ from axiom.semantics import (
     eval_function,
 )
 from axiom.vcgen import VerifyStatus, verify_function
-from axiom.vir import TypeCheckError, check_spec_file, lower_to_vir
+from axiom.vir import TypeCheckError, VerifiedFnIR, check_spec_file, lower_to_vir
+from axiom.vir_interp import (
+    check_vir_postconditions,
+    check_vir_preconditions,
+    eval_vir_function,
+)
 
 I64_STRATEGY = st.one_of(
     st.sampled_from([I64_MIN, I64_MIN + 1, -100, -7, -2, -1, 0, 1, 2, 7, 100, I64_MAX - 1, I64_MAX]),
@@ -42,6 +47,7 @@ I64_STRATEGY = st.one_of(
 class TestSourceToVCSoundnessAudit(unittest.TestCase):
     _specs: ClassVar[dict[str, FnSpec]] = {}
     _impl_map: ClassVar[dict[str, FnImpl]] = {}
+    _vir_map: ClassVar[dict[str, VerifiedFnIR]] = {}
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -83,6 +89,7 @@ class TestSourceToVCSoundnessAudit(unittest.TestCase):
         cls._specs = check_spec_file(spec)
         cls._impl_map = {f.name: f for f in impl.functions}
         vir = lower_to_vir(spec, impl)
+        cls._vir_map = {f.name: f for f in vir}
         for fn_ir in vir:
             res = verify_function(fn_ir, cls._specs)
             if res.status != VerifyStatus.VERIFIED:
@@ -159,10 +166,14 @@ class TestSourceToVCSoundnessAudit(unittest.TestCase):
         for fname, args in cases:
             if check_preconditions_concrete(self._specs[fname], args):
                 ret = eval_function(self._impl_map[fname], args, self._impl_map)
+                vir_ret = eval_vir_function(self._vir_map[fname], args, self._vir_map)
+                self.assertEqual(ret, vir_ret)
                 self.assertTrue(
                     check_postconditions_concrete(self._specs[fname], args, ret),
                     f"Reference semantics violated postcondition for {fname}({args}) -> {ret}",
                 )
+                self.assertTrue(check_vir_preconditions(self._vir_map[fname], args))
+                self.assertTrue(check_vir_postconditions(self._vir_map[fname], args, vir_ret))
 
     def test_05_refuted_counterexamples_genuinely_fail_in_reference_semantics(self) -> None:
         buggy_cases = [
@@ -232,6 +243,74 @@ class TestSourceToVCSoundnessAudit(unittest.TestCase):
                 trapped or not post_ok,
                 f"Z3 counterexample {ce} for {fname} unexpectedly succeeded in reference semantics!",
             )
+
+    def test_06_symbolic_variable_collision_attacks_refuted(self) -> None:
+        """Adversarial regression tests for generated-vs-user symbolic variable collisions."""
+        collision_cases = [
+            # 1. Exact parameter collision with former `__call_g_1` naming
+            (
+                "spec fn g(x: i64) -> i64 ensures { result == 0 }\n"
+                "spec fn f(__call_g_1: i64) -> i64 ensures { result == __call_g_1 + 1 }",
+                "fn g(x: i64) -> i64 { return 0; }\n"
+                "fn f(__call_g_1: i64) -> i64 { let y = g(__call_g_1); return y + 1; }",
+                "f",
+            ),
+            # 2. Parameter mimicking internal `ax_sym_1` / `ax_call_1` SMT prefixes
+            (
+                "spec fn g(x: i64) -> i64 ensures { result == 0 }\n"
+                "spec fn f(ax_call_1: i64, ax_sym_1: i64) -> i64 ensures { result == ax_call_1 + ax_sym_1 }",
+                "fn g(x: i64) -> i64 { return 0; }\n"
+                "fn f(ax_call_1: i64, ax_sym_1: i64) -> i64 { let y = g(ax_call_1); return y + ax_sym_1; }",
+                "f",
+            ),
+            # 3. Local variable collision & shadowing around nested calls
+            (
+                "spec fn g(x: i64) -> i64 ensures { result == 0 }\n"
+                "spec fn f(x: i64) -> i64 ensures { result == x }",
+                "fn g(x: i64) -> i64 { return 0; }\n"
+                "fn f(x: i64) -> i64 { let __call_g_1 = x; let ax_call_1 = g(g(__call_g_1)); return ax_call_1; }",
+                "f",
+            ),
+        ]
+        for s_src, i_src, target in collision_cases:
+            sf = parse_spec(s_src)
+            im = parse_impl(i_src)
+            specs = check_spec_file(sf)
+            vir = lower_to_vir(sf, im)
+            fn_ir = next(f for f in vir if f.name == target)
+            vr = verify_function(fn_ir, specs)
+            self.assertEqual(
+                vr.status,
+                VerifyStatus.REFUTED,
+                f"SOUNDNESS REGRESSION: collision exploit {target} was NOT refuted!\n{s_src}",
+            )
+            # Also verify no raw user variable name appears in emitted SMT2 declarations
+            for ob in vr.obligations:
+                self.assertNotIn("__call_g_1", ob.smt2)
+
+    def test_07_valid_function_with_collision_names_still_verifies(self) -> None:
+        sf = parse_spec(
+            """
+            spec fn g(x: i64) -> i64 ensures { result == 0 }
+            spec fn f(__call_g_1: i64, ax_call_1: i64) -> i64
+                requires { __call_g_1 < i64::MAX && ax_call_1 == 0 }
+                ensures { result == __call_g_1 + 1 }
+            """
+        )
+        im = parse_impl(
+            """
+            fn g(x: i64) -> i64 { return 0; }
+            fn f(__call_g_1: i64, ax_call_1: i64) -> i64 {
+                let ax_sym_1 = g(__call_g_1);
+                return __call_g_1 + ax_sym_1 + ax_call_1 + 1;
+            }
+            """
+        )
+        specs = check_spec_file(sf)
+        vir = lower_to_vir(sf, im)
+        vir_map = {f.name: f for f in vir}
+        self.assertEqual(verify_function(vir_map["f"], specs).status, VerifyStatus.VERIFIED)
+        self.assertEqual(eval_vir_function(vir_map["f"], [41, 0], vir_map), 42)
 
 
 if __name__ == "__main__":

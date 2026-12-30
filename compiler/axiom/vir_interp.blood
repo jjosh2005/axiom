@@ -1,0 +1,342 @@
+/// Independent executable interpreter over Axiom's Typed Verification IR (VIR).
+///
+/// Evaluates `VerifiedFnIR` directly by unique `SymbolId` with exact checked 64-bit
+/// signed arithmetic, hardware-faithful truncating division/remainder, and short-circuit
+/// logical evaluation. Used for VIR-to-Blood translation validation and differential testing
+/// independently of the SMT VC generator.
+namespace blood.axiom;
+
+@derive(Copy, Eq)
+pub enum VirVal {
+    Int { v: i64 }
+    Bool { v: bool }
+}
+
+pub enum VirEvalOutcome {
+    Ok { val: VirVal }
+    Trap { reason: str }
+}
+
+priv fn checked_add_i64(a: i64, b: i64) -> Option<i64> {
+    if b > 0i64 && a > AXIOM_I64_MAX - b { return Option.None }
+    if b < 0i64 && a < AXIOM_I64_MIN - b { return Option.None }
+    Option.Some(a + b)
+}
+
+priv fn checked_sub_i64(a: i64, b: i64) -> Option<i64> {
+    if b < 0i64 && a > AXIOM_I64_MAX + b { return Option.None }
+    if b > 0i64 && a < AXIOM_I64_MIN + b { return Option.None }
+    Option.Some(a - b)
+}
+
+priv fn checked_neg_i64(a: i64) -> Option<i64> {
+    if a == AXIOM_I64_MIN { return Option.None }
+    Option.Some(-a)
+}
+
+priv fn checked_mul_i64(a: i64, b: i64) -> Option<i64> {
+    if a == 0i64 || b == 0i64 { return Option.Some(0i64) }
+    if (a == AXIOM_I64_MIN && b == -1i64) || (b == AXIOM_I64_MIN && a == -1i64) {
+        return Option.None
+    }
+    if a == AXIOM_I64_MIN || b == AXIOM_I64_MIN {
+        if a == 1i64 || b == 1i64 { return Option.Some(AXIOM_I64_MIN) }
+        return Option.None
+    }
+    let abs_a: i64 = if a < 0i64 { -a } else { a }
+    let abs_b: i64 = if b < 0i64 { -b } else { b }
+    if abs_a > AXIOM_I64_MAX / abs_b {
+        let neg_result = (a < 0i64) != (b < 0i64)
+        if neg_result && (AXIOM_I64_MIN / a) == b && (AXIOM_I64_MIN % a) == 0i64 {
+            return Option.Some(AXIOM_I64_MIN)
+        }
+        return Option.None
+    }
+    Option.Some(a * b)
+}
+
+priv fn eval_vir_expr(
+    expr: VirExpr,
+    env: Map<u64, VirVal>,
+    fns: Map<str, VerifiedFnIR>,
+) -> VirEvalOutcome {
+    match expr {
+        VirExpr.ConstI64 { value } => VirEvalOutcome.Ok { val: VirVal.Int { v: value } }
+        VirExpr.ConstBool { value } => VirEvalOutcome.Ok { val: VirVal.Bool { v: value } }
+        VirExpr.Var { sym_id, .. } => match env.lookup(sym_id) {
+            Option.Some(val) => VirEvalOutcome.Ok { val }
+            Option.None => VirEvalOutcome.Trap { reason: "unbound_symbol" }
+        }
+        VirExpr.CheckedNeg { operand } => match eval_vir_expr(operand, env, fns) {
+            VirEvalOutcome.Trap { reason } => VirEvalOutcome.Trap { reason: reason.clone() }
+            VirEvalOutcome.Ok { val: VirVal.Int { v } } => match checked_neg_i64(v) {
+                Option.Some(r) => VirEvalOutcome.Ok { val: VirVal.Int { v: r } }
+                Option.None => VirEvalOutcome.Trap { reason: "negation_overflow" }
+            }
+            VirEvalOutcome.Ok { .. } => VirEvalOutcome.Trap { reason: "type_error" }
+        }
+        VirExpr.BoolNot { operand } => match eval_vir_expr(operand, env, fns) {
+            VirEvalOutcome.Trap { reason } => VirEvalOutcome.Trap { reason: reason.clone() }
+            VirEvalOutcome.Ok { val: VirVal.Bool { v } } => VirEvalOutcome.Ok { val: VirVal.Bool { v: !v } }
+            VirEvalOutcome.Ok { .. } => VirEvalOutcome.Trap { reason: "type_error" }
+        }
+        VirExpr.ShortAnd { left, right } => match eval_vir_expr(left, env, fns) {
+            VirEvalOutcome.Trap { reason } => VirEvalOutcome.Trap { reason: reason.clone() }
+            VirEvalOutcome.Ok { val: VirVal.Bool { v: false } } => VirEvalOutcome.Ok { val: VirVal.Bool { v: false } }
+            VirEvalOutcome.Ok { val: VirVal.Bool { v: true } } => eval_vir_expr(right, env, fns)
+            VirEvalOutcome.Ok { .. } => VirEvalOutcome.Trap { reason: "type_error" }
+        }
+        VirExpr.ShortOr { left, right } => match eval_vir_expr(left, env, fns) {
+            VirEvalOutcome.Trap { reason } => VirEvalOutcome.Trap { reason: reason.clone() }
+            VirEvalOutcome.Ok { val: VirVal.Bool { v: true } } => VirEvalOutcome.Ok { val: VirVal.Bool { v: true } }
+            VirEvalOutcome.Ok { val: VirVal.Bool { v: false } } => eval_vir_expr(right, env, fns)
+            VirEvalOutcome.Ok { .. } => VirEvalOutcome.Trap { reason: "type_error" }
+        }
+        VirExpr.Implies { left, right } => match eval_vir_expr(left, env, fns) {
+            VirEvalOutcome.Trap { reason } => VirEvalOutcome.Trap { reason: reason.clone() }
+            VirEvalOutcome.Ok { val: VirVal.Bool { v: false } } => VirEvalOutcome.Ok { val: VirVal.Bool { v: true } }
+            VirEvalOutcome.Ok { val: VirVal.Bool { v: true } } => eval_vir_expr(right, env, fns)
+            VirEvalOutcome.Ok { .. } => VirEvalOutcome.Trap { reason: "type_error" }
+        }
+        VirExpr.Select { cond, then_expr, else_expr, .. } => match eval_vir_expr(cond, env, fns) {
+            VirEvalOutcome.Trap { reason } => VirEvalOutcome.Trap { reason: reason.clone() }
+            VirEvalOutcome.Ok { val: VirVal.Bool { v: true } } => eval_vir_expr(then_expr, env, fns)
+            VirEvalOutcome.Ok { val: VirVal.Bool { v: false } } => eval_vir_expr(else_expr, env, fns)
+            VirEvalOutcome.Ok { .. } => VirEvalOutcome.Trap { reason: "type_error" }
+        }
+        VirExpr.Call { callee, args, .. } => {
+            let arg_vals: Vec<VirVal> = []
+            for a in args {
+                match eval_vir_expr(a, env, fns) {
+                    VirEvalOutcome.Trap { reason } => return VirEvalOutcome.Trap { reason: reason.clone() }
+                    VirEvalOutcome.Ok { val } => arg_vals.push(val)
+                }
+            }
+            match fns.lookup(callee) {
+                Option.Some(target) => eval_vir_function(target, arg_vals, fns)
+                Option.None => VirEvalOutcome.Trap { reason: "uninterpreted_callee:$callee" }
+            }
+        }
+        VirExpr.CheckedAdd { left, right } => {
+            let lv = match eval_vir_expr(left, env, fns) {
+                VirEvalOutcome.Trap { reason } => return VirEvalOutcome.Trap { reason: reason.clone() }
+                VirEvalOutcome.Ok { val: VirVal.Int { v } } => v
+                VirEvalOutcome.Ok { .. } => return VirEvalOutcome.Trap { reason: "type_error" }
+            }
+            let rv = match eval_vir_expr(right, env, fns) {
+                VirEvalOutcome.Trap { reason } => return VirEvalOutcome.Trap { reason: reason.clone() }
+                VirEvalOutcome.Ok { val: VirVal.Int { v } } => v
+                VirEvalOutcome.Ok { .. } => return VirEvalOutcome.Trap { reason: "type_error" }
+            }
+            match checked_add_i64(lv, rv) {
+                Option.Some(r) => VirEvalOutcome.Ok { val: VirVal.Int { v: r } }
+                Option.None => VirEvalOutcome.Trap { reason: "add_overflow" }
+            }
+        }
+        VirExpr.CheckedSub { left, right } => {
+            let lv = match eval_vir_expr(left, env, fns) {
+                VirEvalOutcome.Trap { reason } => return VirEvalOutcome.Trap { reason: reason.clone() }
+                VirEvalOutcome.Ok { val: VirVal.Int { v } } => v
+                VirEvalOutcome.Ok { .. } => return VirEvalOutcome.Trap { reason: "type_error" }
+            }
+            let rv = match eval_vir_expr(right, env, fns) {
+                VirEvalOutcome.Trap { reason } => return VirEvalOutcome.Trap { reason: reason.clone() }
+                VirEvalOutcome.Ok { val: VirVal.Int { v } } => v
+                VirEvalOutcome.Ok { .. } => return VirEvalOutcome.Trap { reason: "type_error" }
+            }
+            match checked_sub_i64(lv, rv) {
+                Option.Some(r) => VirEvalOutcome.Ok { val: VirVal.Int { v: r } }
+                Option.None => VirEvalOutcome.Trap { reason: "sub_overflow" }
+            }
+        }
+        VirExpr.CheckedMul { left, right } => {
+            let lv = match eval_vir_expr(left, env, fns) {
+                VirEvalOutcome.Trap { reason } => return VirEvalOutcome.Trap { reason: reason.clone() }
+                VirEvalOutcome.Ok { val: VirVal.Int { v } } => v
+                VirEvalOutcome.Ok { .. } => return VirEvalOutcome.Trap { reason: "type_error" }
+            }
+            let rv = match eval_vir_expr(right, env, fns) {
+                VirEvalOutcome.Trap { reason } => return VirEvalOutcome.Trap { reason: reason.clone() }
+                VirEvalOutcome.Ok { val: VirVal.Int { v } } => v
+                VirEvalOutcome.Ok { .. } => return VirEvalOutcome.Trap { reason: "type_error" }
+            }
+            match checked_mul_i64(lv, rv) {
+                Option.Some(r) => VirEvalOutcome.Ok { val: VirVal.Int { v: r } }
+                Option.None => VirEvalOutcome.Trap { reason: "mul_overflow" }
+            }
+        }
+        VirExpr.CheckedTruncDiv { left, right } => {
+            let lv = match eval_vir_expr(left, env, fns) {
+                VirEvalOutcome.Trap { reason } => return VirEvalOutcome.Trap { reason: reason.clone() }
+                VirEvalOutcome.Ok { val: VirVal.Int { v } } => v
+                VirEvalOutcome.Ok { .. } => return VirEvalOutcome.Trap { reason: "type_error" }
+            }
+            let rv = match eval_vir_expr(right, env, fns) {
+                VirEvalOutcome.Trap { reason } => return VirEvalOutcome.Trap { reason: reason.clone() }
+                VirEvalOutcome.Ok { val: VirVal.Int { v } } => v
+                VirEvalOutcome.Ok { .. } => return VirEvalOutcome.Trap { reason: "type_error" }
+            }
+            if rv == 0i64 { return VirEvalOutcome.Trap { reason: "div_by_zero" } }
+            if lv == AXIOM_I64_MIN && rv == -1i64 { return VirEvalOutcome.Trap { reason: "div_overflow" } }
+            VirEvalOutcome.Ok { val: VirVal.Int { v: lv / rv } }
+        }
+        VirExpr.CheckedTruncMod { left, right } => {
+            let lv = match eval_vir_expr(left, env, fns) {
+                VirEvalOutcome.Trap { reason } => return VirEvalOutcome.Trap { reason: reason.clone() }
+                VirEvalOutcome.Ok { val: VirVal.Int { v } } => v
+                VirEvalOutcome.Ok { .. } => return VirEvalOutcome.Trap { reason: "type_error" }
+            }
+            let rv = match eval_vir_expr(right, env, fns) {
+                VirEvalOutcome.Trap { reason } => return VirEvalOutcome.Trap { reason: reason.clone() }
+                VirEvalOutcome.Ok { val: VirVal.Int { v } } => v
+                VirEvalOutcome.Ok { .. } => return VirEvalOutcome.Trap { reason: "type_error" }
+            }
+            if rv == 0i64 { return VirEvalOutcome.Trap { reason: "mod_by_zero" } }
+            if lv == AXIOM_I64_MIN && rv == -1i64 { return VirEvalOutcome.Trap { reason: "mod_overflow" } }
+            VirEvalOutcome.Ok { val: VirVal.Int { v: lv % rv } }
+        }
+        VirExpr.Eq { left, right } => {
+            let lv = match eval_vir_expr(left, env, fns) {
+                VirEvalOutcome.Trap { reason } => return VirEvalOutcome.Trap { reason: reason.clone() }
+                VirEvalOutcome.Ok { val } => val
+            }
+            let rv = match eval_vir_expr(right, env, fns) {
+                VirEvalOutcome.Trap { reason } => return VirEvalOutcome.Trap { reason: reason.clone() }
+                VirEvalOutcome.Ok { val } => val
+            }
+            VirEvalOutcome.Ok { val: VirVal.Bool { v: lv == rv } }
+        }
+        VirExpr.Ne { left, right } => {
+            let lv = match eval_vir_expr(left, env, fns) {
+                VirEvalOutcome.Trap { reason } => return VirEvalOutcome.Trap { reason: reason.clone() }
+                VirEvalOutcome.Ok { val } => val
+            }
+            let rv = match eval_vir_expr(right, env, fns) {
+                VirEvalOutcome.Trap { reason } => return VirEvalOutcome.Trap { reason: reason.clone() }
+                VirEvalOutcome.Ok { val } => val
+            }
+            VirEvalOutcome.Ok { val: VirVal.Bool { v: lv != rv } }
+        }
+        VirExpr.Lt { left, right } => {
+            let lv = match eval_vir_expr(left, env, fns) {
+                VirEvalOutcome.Trap { reason } => return VirEvalOutcome.Trap { reason: reason.clone() }
+                VirEvalOutcome.Ok { val: VirVal.Int { v } } => v
+                VirEvalOutcome.Ok { .. } => return VirEvalOutcome.Trap { reason: "type_error" }
+            }
+            let rv = match eval_vir_expr(right, env, fns) {
+                VirEvalOutcome.Trap { reason } => return VirEvalOutcome.Trap { reason: reason.clone() }
+                VirEvalOutcome.Ok { val: VirVal.Int { v } } => v
+                VirEvalOutcome.Ok { .. } => return VirEvalOutcome.Trap { reason: "type_error" }
+            }
+            VirEvalOutcome.Ok { val: VirVal.Bool { v: lv < rv } }
+        }
+        VirExpr.Le { left, right } => {
+            let lv = match eval_vir_expr(left, env, fns) {
+                VirEvalOutcome.Trap { reason } => return VirEvalOutcome.Trap { reason: reason.clone() }
+                VirEvalOutcome.Ok { val: VirVal.Int { v } } => v
+                VirEvalOutcome.Ok { .. } => return VirEvalOutcome.Trap { reason: "type_error" }
+            }
+            let rv = match eval_vir_expr(right, env, fns) {
+                VirEvalOutcome.Trap { reason } => return VirEvalOutcome.Trap { reason: reason.clone() }
+                VirEvalOutcome.Ok { val: VirVal.Int { v } } => v
+                VirEvalOutcome.Ok { .. } => return VirEvalOutcome.Trap { reason: "type_error" }
+            }
+            VirEvalOutcome.Ok { val: VirVal.Bool { v: lv <= rv } }
+        }
+        VirExpr.Gt { left, right } => {
+            let lv = match eval_vir_expr(left, env, fns) {
+                VirEvalOutcome.Trap { reason } => return VirEvalOutcome.Trap { reason: reason.clone() }
+                VirEvalOutcome.Ok { val: VirVal.Int { v } } => v
+                VirEvalOutcome.Ok { .. } => return VirEvalOutcome.Trap { reason: "type_error" }
+            }
+            let rv = match eval_vir_expr(right, env, fns) {
+                VirEvalOutcome.Trap { reason } => return VirEvalOutcome.Trap { reason: reason.clone() }
+                VirEvalOutcome.Ok { val: VirVal.Int { v } } => v
+                VirEvalOutcome.Ok { .. } => return VirEvalOutcome.Trap { reason: "type_error" }
+            }
+            VirEvalOutcome.Ok { val: VirVal.Bool { v: lv > rv } }
+        }
+        VirExpr.Ge { left, right } => {
+            let lv = match eval_vir_expr(left, env, fns) {
+                VirEvalOutcome.Trap { reason } => return VirEvalOutcome.Trap { reason: reason.clone() }
+                VirEvalOutcome.Ok { val: VirVal.Int { v } } => v
+                VirEvalOutcome.Ok { .. } => return VirEvalOutcome.Trap { reason: "type_error" }
+            }
+            let rv = match eval_vir_expr(right, env, fns) {
+                VirEvalOutcome.Trap { reason } => return VirEvalOutcome.Trap { reason: reason.clone() }
+                VirEvalOutcome.Ok { val: VirVal.Int { v } } => v
+                VirEvalOutcome.Ok { .. } => return VirEvalOutcome.Trap { reason: "type_error" }
+            }
+            VirEvalOutcome.Ok { val: VirVal.Bool { v: lv >= rv } }
+        }
+    }
+}
+
+priv enum StmtEvalOutcome {
+    Returned { val: VirVal }
+    Continue
+    Trap { reason: str }
+}
+
+priv fn eval_vir_stmts(
+    stmts: Vec<VirStmt>,
+    env: Map<u64, VirVal>,
+    fns: Map<str, VerifiedFnIR>,
+) -> StmtEvalOutcome {
+    let local_env = env.clone()
+    for stmt in stmts {
+        match stmt {
+            VirStmt.Bind { sym_id, value, .. } => match eval_vir_expr(value, local_env, fns) {
+                VirEvalOutcome.Trap { reason } => return StmtEvalOutcome.Trap { reason: reason.clone() }
+                VirEvalOutcome.Ok { val } => local_env.insert(sym_id, val)
+            }
+            VirStmt.Discard { value } => match eval_vir_expr(value, local_env, fns) {
+                VirEvalOutcome.Trap { reason } => return StmtEvalOutcome.Trap { reason: reason.clone() }
+                VirEvalOutcome.Ok { .. } => ()
+            }
+            VirStmt.Return { value } => match eval_vir_expr(value, local_env, fns) {
+                VirEvalOutcome.Trap { reason } => return StmtEvalOutcome.Trap { reason: reason.clone() }
+                VirEvalOutcome.Ok { val } => return StmtEvalOutcome.Returned { val }
+            }
+            VirStmt.Branch { cond, then_body, else_body } => match eval_vir_expr(cond, local_env, fns) {
+                VirEvalOutcome.Trap { reason } => return StmtEvalOutcome.Trap { reason: reason.clone() }
+                VirEvalOutcome.Ok { val: VirVal.Bool { v: true } } => {
+                    match eval_vir_stmts(then_body, local_env, fns) {
+                        StmtEvalOutcome.Returned { val } => return StmtEvalOutcome.Returned { val }
+                        StmtEvalOutcome.Trap { reason } => return StmtEvalOutcome.Trap { reason: reason.clone() }
+                        StmtEvalOutcome.Continue => ()
+                    }
+                }
+                VirEvalOutcome.Ok { val: VirVal.Bool { v: false } } => {
+                    match eval_vir_stmts(else_body, local_env, fns) {
+                        StmtEvalOutcome.Returned { val } => return StmtEvalOutcome.Returned { val }
+                        StmtEvalOutcome.Trap { reason } => return StmtEvalOutcome.Trap { reason: reason.clone() }
+                        StmtEvalOutcome.Continue => ()
+                    }
+                }
+                VirEvalOutcome.Ok { .. } => return StmtEvalOutcome.Trap { reason: "type_error" }
+            }
+        }
+    }
+    StmtEvalOutcome.Continue
+}
+
+/// Evaluates a Typed VIR function concretely using unique `SymbolId` bindings.
+priv fn eval_vir_function(
+    fn_ir: VerifiedFnIR,
+    args: Vec<VirVal>,
+    fns: Map<str, VerifiedFnIR>,
+) -> VirEvalOutcome {
+    if args.len() != fn_ir.params.len() {
+        return VirEvalOutcome.Trap { reason: "arity_mismatch" }
+    }
+    let env: Map<u64, VirVal> = Map.new<u64, VirVal>()
+    for i in 0..fn_ir.params.len() {
+        env.insert(fn_ir.params[i].id, args[i])
+    }
+    match eval_vir_stmts(fn_ir.body, env, fns) {
+        StmtEvalOutcome.Returned { val } => VirEvalOutcome.Ok { val }
+        StmtEvalOutcome.Trap { reason } => VirEvalOutcome.Trap { reason: reason.clone() }
+        StmtEvalOutcome.Continue => VirEvalOutcome.Trap { reason: "no_return" }
+    }
+}

@@ -45,15 +45,18 @@ axiom/
 │   ├── THREAT_MODEL.md                 # Security threat model, key-registry trust root & TCB
 │   └── AXIOM_SPEC_v0.2.md              # Historical v0.2 design specification
 ├── CONTRIBUTING.md                     # Contributor setup, tracks & soundness rules
+├── formal/
+│   └── AxiomCore.lean                  # Mechanized Lean 4 core VC soundness & symbol disjointness proof
 ├── conformance/
-│   ├── corpus.json                     # Shared Python <-> Blood semantic parity conformance corpus
-│   └── check_parity.py                 # Mandatory CI parity & cross-signing interoperability gate
+│   ├── corpus.json                     # Shared Python <-> Blood structured-stage parity corpus
+│   └── check_parity.py                 # Mandatory CI structured-stage parity & translation validation gate
 ├── compiler/
 │   └── axiom/                          # Native Blood compiler extension (namespace blood.axiom;)
 │       ├── ast.blood                   # AST nodes and error types
 │       ├── parse.blood                 # Lexer & recursive-descent parser for .spec.ax / .impl.ax
-│       ├── vir.blood                   # Static type checker, effect subtyping, and Typed VIR
-│       ├── smt.blood                   # Path-sensitive SMT-LIB2 VC gen, call composition, Z3 bridge
+│       ├── vir.blood                   # Independent Typed VIR (`VirExpr`/`VirStmt`) with unique `SymbolId`s
+│       ├── vir_interp.blood            # Independent executable Typed VIR interpreter
+│       ├── smt.blood                   # Disjoint-namespace (`ax_sym_*`/`ax_call_*`) SMT-LIB2 VC gen & Z3 bridge
 │       ├── config.blood                # Hashed axiom.json config, allowlists, trusted_assumptions
 │       ├── governance.blood            # Pure-Blood RFC 8032 Ed25519 keygen, signing, .sis.keys.json
 │       ├── stdlib.blood                # Contracted Console/Network/FS/Clock/Threading/Process bindings

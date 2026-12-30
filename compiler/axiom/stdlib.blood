@@ -178,29 +178,16 @@ pub fn is_stdlib_fn(name: str) -> bool {
     stdlib_specs().contains(name)
 }
 
-priv fn collect_stmt_callees(stmts: Vec<AxiomStmt>, mut out: Set<str>) {
-    for stmt in stmts {
-        match stmt {
-            AxiomStmt.Let { value, .. } => collect_callees(value, mut out)
-            AxiomStmt.If { cond, then_body, else_body } => {
-                collect_callees(cond, mut out)
-                collect_stmt_callees(then_body, mut out)
-                collect_stmt_callees(else_body, mut out)
-            }
-            AxiomStmt.Return { value } => collect_callees(value, mut out)
-        }
-    }
-}
-
 /// Collects explicit `trusted_assumptions` for any stdlib OS/IO trust boundaries called by `vir_fns`.
 pub fn collect_stdlib_assumptions(vir_fns: Vec<VerifiedFnIR>, cfg: AxiomConfig) -> Vec<str> fails { AxiomError } {
     let stds = stdlib_specs()
-    let called: Set<str> = Set.new<str>()
+    let raw_called: Vec<str> = []
     for f in vir_fns {
-        collect_stmt_callees(f.body, mut called)
+        collect_vir_stmt_callees(f.body, mut raw_called)
     }
+    let called = sorted_unique(raw_called)
     let out: Vec<str> = []
-    for name in called.items_view() {
+    for name in called {
         if stds.contains(name) {
             if !cfg.allow_stdlib_trust_boundaries {
                 fail AxiomError.TypeCheck {

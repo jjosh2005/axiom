@@ -1100,12 +1100,115 @@ priv fn parse_u64_positive(s: str) -> u64 fails { AxiomError } {
     val
 }
 
-/// Runs `blood axiom <init-config|keygen|approve|verify|build|refine|check-proof> ...`, returning `(output, exit_code)`.
+@derive(std.Json)
+pub struct StageOutput {
+    pub stage: str
+    pub accepted: bool
+    pub status: str = ""
+    pub error_kind: str = ""
+    pub detail: str = ""
+}
+
+priv fn error_kind_str(err: AxiomError) -> (str, str) {
+    match err {
+        AxiomError.Parse { msg } => ("ParseError", msg.clone())
+        AxiomError.TypeCheck { msg } => ("TypeCheckError", msg.clone())
+        AxiomError.Io { msg } => ("IoError", msg.clone())
+        AxiomError.Json { msg } => ("JsonError", msg.clone())
+        AxiomError.Solver { msg } => ("SolverError", msg.clone())
+        AxiomError.Governance { msg } => ("GovernanceError", msg.clone())
+    }
+}
+
+priv fn exec_stage_cli(args: Vec<str>) -> (str, u8) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if args.len() < 3 {
+        let out = std.json.encode(StageOutput {
+            stage: "stage",
+            accepted: false,
+            error_kind: "UsageError",
+            detail: "usage: blood axiom stage parse-spec|parse-impl|check-vir|verify FILE1 [FILE2]",
+        })
+        return ("$out\n", 2u8)
+    }
+    let stage = args[1].clone()
+    let res = try {
+        if stage == "parse-spec" {
+            let raw = try { std.sys.Fs.read_text(args[2])? } catch {
+                std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Cannot read '$path'" }
+                std.Malformed {} => fail AxiomError.Io { msg: "Invalid UTF-8" }
+            }
+            let _ = parse_spec(raw)?
+            StageOutput { stage: stage.clone(), accepted: true, status: "Parsed" }
+        } else if stage == "parse-impl" {
+            let raw = try { std.sys.Fs.read_text(args[2])? } catch {
+                std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Cannot read '$path'" }
+                std.Malformed {} => fail AxiomError.Io { msg: "Invalid UTF-8" }
+            }
+            let _ = parse_impl(raw)?
+            StageOutput { stage: stage.clone(), accepted: true, status: "Parsed" }
+        } else if stage == "check-vir" || stage == "verify" {
+            if args.len() < 4 {
+                fail AxiomError.Io { msg: "stage '$stage' requires SPEC.ax IMPL.ax" }
+            }
+            let spec_raw = try { std.sys.Fs.read_text(args[2])? } catch {
+                std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Cannot read '$path'" }
+                std.Malformed {} => fail AxiomError.Io { msg: "Invalid UTF-8" }
+            }
+            let impl_raw = try { std.sys.Fs.read_text(args[3])? } catch {
+                std.sys.IoError { path, .. } => fail AxiomError.Io { msg: "Cannot read '$path'" }
+                std.Malformed {} => fail AxiomError.Io { msg: "Invalid UTF-8" }
+            }
+            let sf = parse_spec(spec_raw)?
+            let im = parse_impl(impl_raw)?
+            let all_specs = check_spec_file(sf)?
+            let vir_fns = lower_to_vir(sf, im)?
+            if stage == "check-vir" {
+                StageOutput { stage: stage.clone(), accepted: true, status: "Lowered" }
+            } else {
+                let overall = VerifyStatus.Verified
+                for f in vir_fns {
+                    let vr = verify_function_with_specs(f, all_specs, false)?
+                    if vr.status == VerifyStatus.Refuted {
+                        overall = VerifyStatus.Refuted
+                        break
+                    }
+                    if vr.status == VerifyStatus.Unknown {
+                        overall = VerifyStatus.Unknown
+                    }
+                }
+                StageOutput {
+                    stage: stage.clone(),
+                    accepted: overall == VerifyStatus.Verified,
+                    status: verify_status_str(overall),
+                }
+            }
+        } else {
+            StageOutput {
+                stage: stage.clone(),
+                accepted: false,
+                error_kind: "UsageError",
+                detail: "unknown stage '$stage'",
+            }
+        }
+    } catch {
+        err => {
+            let (kind, msg) = error_kind_str(err)
+            StageOutput { stage: stage.clone(), accepted: false, error_kind: kind, detail: msg }
+        }
+    }
+    let json_s = std.json.encode(res)
+    ("$json_s\n", if res.accepted { 0u8 } else { 1u8 })
+}
+
+/// Runs `blood axiom <init-config|keygen|approve|verify|build|refine|check-proof|stage> ...`, returning `(output, exit_code)`.
 pub fn exec_axiom_cli(args: Vec<str>) -> (str, u8) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
     if args.len() == 0 {
-        return ("usage: blood axiom <init-config|keygen|approve|verify|build|refine|check-proof> ...\n", 2u8)
+        return ("usage: blood axiom <init-config|keygen|approve|verify|build|refine|check-proof|stage> ...\n", 2u8)
     }
     let sub = args[0].clone()
+    if sub == "stage" {
+        return exec_stage_cli(args)
+    }
     let cfg_path = flag_value(args, "--config") ?? ""
     try {
         if sub == "init-config" {

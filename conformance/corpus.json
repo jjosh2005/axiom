@@ -1,11 +1,17 @@
 {
-  "schema_version": "0.3.2",
-  "description": "Shared Python <-> Native Blood semantic parity conformance corpus for Axiom.",
+  "schema_version": "0.3.3",
+  "description": "Shared Python <-> Native Blood structured-stage conformance corpus for Axiom.",
   "parser": [
     {
       "id": "parse_valid_i64_min_literal",
       "kind": "impl",
       "source": "fn min_val() -> i64 { return -9223372036854775808; }",
+      "expect_ok": true
+    },
+    {
+      "id": "parse_valid_i64_max_literal",
+      "kind": "impl",
+      "source": "fn max_val() -> i64 { return 9223372036854775807; }",
       "expect_ok": true
     },
     {
@@ -18,6 +24,12 @@
       "id": "parse_valid_spec_with_effects_and_modifies",
       "kind": "spec",
       "source": "spec fn step(mut x: i64) -> i64 version \"1.2\" needs { Clock } modifies { x } requires { x < i64::MAX } ensures { result == x + 1 }",
+      "expect_ok": true
+    },
+    {
+      "id": "parse_valid_nested_16_levels",
+      "kind": "impl",
+      "source": "fn deep_ok(x: i64) -> i64 { return ((((((((((((((((x)))))))))))))))); }",
       "expect_ok": true
     },
     {
@@ -75,6 +87,30 @@
       "spec": "spec fn oracle(x: i64) -> i64 ensures { result == 99 }\nspec fn caller(x: i64) -> i64 ensures { result == 99 }",
       "impl": "fn caller(x: i64) -> i64 { return oracle(x); }",
       "expect_ok": false
+    },
+    {
+      "id": "vir_reject_malformed_call_wrong_arity",
+      "spec": "spec fn add2(a: i64, b: i64) -> i64 ensures { result == a }\nspec fn caller(x: i64) -> i64 ensures { result == x }",
+      "impl": "fn add2(a: i64, b: i64) -> i64 { return a; }\nfn caller(x: i64) -> i64 { return add2(x); }",
+      "expect_ok": false
+    },
+    {
+      "id": "vir_reject_malformed_call_wrong_arg_type",
+      "spec": "spec fn take_int(a: i64) -> i64 ensures { result == a }\nspec fn caller(f: bool) -> i64 ensures { result == 0 }",
+      "impl": "fn take_int(a: i64) -> i64 { return a; }\nfn caller(f: bool) -> i64 { return take_int(f); }",
+      "expect_ok": false
+    },
+    {
+      "id": "vir_reject_empty_else_missing_return",
+      "spec": "spec fn maybe_ret(f: bool) -> i64 ensures { result == 1 }",
+      "impl": "fn maybe_ret(f: bool) -> i64 { if f { return 1; } }",
+      "expect_ok": false
+    },
+    {
+      "id": "vir_accept_empty_else_followed_by_return",
+      "spec": "spec fn opt_ret(f: bool) -> i64 ensures { result == 1 || result == 2 }",
+      "impl": "fn opt_ret(f: bool) -> i64 { if f { return 1; } return 2; }",
+      "expect_ok": true
     }
   ],
   "verify": [
@@ -89,6 +125,36 @@
       "spec": "spec fn inc(x: i64) -> i64 ensures { result == x + 1 }",
       "impl": "fn inc(x: i64) -> i64 { return x + 1; }",
       "expect_status": "Refuted"
+    },
+    {
+      "id": "verify_refute_call_var_collision_param",
+      "spec": "spec fn g(x: i64) -> i64 ensures { result == 0 }\nspec fn f(__call_g_1: i64) -> i64 ensures { result == __call_g_1 + 1 }",
+      "impl": "fn g(x: i64) -> i64 { return 0; }\nfn f(__call_g_1: i64) -> i64 { let y = g(__call_g_1); return y + 1; }",
+      "expect_status": "Refuted"
+    },
+    {
+      "id": "verify_refute_internal_prefix_collision",
+      "spec": "spec fn g(x: i64) -> i64 ensures { result == 0 }\nspec fn f(ax_call_1: i64, ax_sym_1: i64) -> i64 ensures { result == ax_call_1 + ax_sym_1 }",
+      "impl": "fn g(x: i64) -> i64 { return 0; }\nfn f(ax_call_1: i64, ax_sym_1: i64) -> i64 { let y = g(ax_call_1); return y + ax_sym_1; }",
+      "expect_status": "Refuted"
+    },
+    {
+      "id": "verify_ok_collision_named_params_and_nested_calls",
+      "spec": "spec fn g(x: i64) -> i64 ensures { result == 0 }\nspec fn f(__call_g_1: i64, ax_call_1: i64) -> i64 requires { __call_g_1 < i64::MAX && ax_call_1 == 0 } ensures { result == __call_g_1 + 1 }",
+      "impl": "fn g(x: i64) -> i64 { return 0; }\nfn f(__call_g_1: i64, ax_call_1: i64) -> i64 { let ax_sym_1 = g(g(__call_g_1)); return __call_g_1 + ax_sym_1 + ax_call_1 + 1; }",
+      "expect_status": "Verified"
+    },
+    {
+      "id": "verify_ok_shadowed_locals_across_branches",
+      "spec": "spec fn shadow(x: i64) -> i64 requires { x >= -100 && x <= 100 } ensures { result == x + 3 }",
+      "impl": "fn shadow(x: i64) -> i64 { let x = x + 1; if x > 0 { let x = x + 2; return x; } else { let x = x + 2; return x; } }",
+      "expect_status": "Verified"
+    },
+    {
+      "id": "verify_ok_empty_else_fallthrough",
+      "spec": "spec fn opt_ret(x: i64) -> i64 ensures { result >= 0 }",
+      "impl": "fn opt_ret(x: i64) -> i64 { if x >= 0 { return x; } return 0; }",
+      "expect_status": "Verified"
     },
     {
       "id": "verify_ok_trunc_neg_div_mod",
@@ -112,6 +178,12 @@
       "id": "verify_ok_short_circuit_guard",
       "spec": "spec fn guarded(a: i64, b: i64) -> i64 ensures { result == 0 || result == 1 }",
       "impl": "fn guarded(a: i64, b: i64) -> i64 { if b != 0 && !(a == i64::MIN && b == -1) && a / b > 0 { return 1; } else { return 0; } }",
+      "expect_status": "Verified"
+    },
+    {
+      "id": "verify_ok_short_circuit_or_guard",
+      "spec": "spec fn or_guard(a: i64, b: i64) -> bool ensures { true }",
+      "impl": "fn or_guard(a: i64, b: i64) -> bool { return b == 0 || (a == i64::MIN && b == -1) || a / b >= 0; }",
       "expect_status": "Verified"
     },
     {

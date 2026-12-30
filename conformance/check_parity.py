@@ -1,22 +1,18 @@
 #!/usr/bin/env python3
-"""Cross-implementation Python <-> Native Blood semantic parity checker.
+"""Cross-implementation Python <-> Native Blood structured-stage parity gate.
 
-Executes BOTH the Python reference implementation (`prototype-py/src/axiom`) AND the
-compiled native Blood compiler binary (`blood-axiom axiom ...`) on every case in
-`conformance/corpus.json` and fails closed on ANY divergence across:
-  1. Parser acceptance / rejection
-  2. VIR type, effect, recursion, and unimplemented-callee checking
-  3. SMT VC verification (`Verified` vs. `Refuted`)
-  4. 5-dimension SIS refinement checking
-  5. Specification consistency checking
-  6. Byte-identical canonical AST Merkle hashes (`spec_merkle_hash`, `impl_canonical_hash`)
-  7. Byte-identical `registry_canonical_hash` and RFC 8032 Ed25519 cross-signed approvals
+Executes BOTH the Python reference CLI (`python -m axiom stage ...`) AND the
+compiled native Blood compiler binary (`blood-axiom axiom stage ...`) on every
+case in `conformance/corpus.json` and compares structured JSON stage results
+(zero CLI text-scraping heuristics!), plus cross-signed Ed25519 governance
+interoperability and VIR-to-Blood translation validation.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -33,7 +29,7 @@ from axiom.governance import (
     registry_canonical_hash,
     sign_approval_entry,
 )
-from axiom.parser import ParseError, parse_impl, parse_spec
+from axiom.parser import parse_impl, parse_spec
 from axiom.sis import (
     ConsistencyStatus,
     approve_spec_file,
@@ -43,8 +39,8 @@ from axiom.sis import (
     impl_canonical_hash,
     spec_merkle_hash,
 )
-from axiom.vcgen import VerifyStatus, verify_function
-from axiom.vir import TypeCheckError, check_spec_file, lower_to_vir
+from axiom.vir import lower_to_vir
+from axiom.vir_interp import eval_vir_function
 
 
 def _run_blood(blood_bin: str, args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -58,6 +54,28 @@ def _run_blood(blood_bin: str, args: list[str], cwd: Path) -> subprocess.Complet
     )
 
 
+def _run_py_stage(args: list[str], cwd: Path) -> dict[str, Any]:
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(REPO_ROOT / "prototype-py" / "src")
+    res = subprocess.run(
+        [sys.executable, "-m", "axiom", "stage", *args],
+        cwd=str(cwd),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    line = res.stdout.strip().splitlines()[-1] if res.stdout.strip() else "{}"
+    return dict(json.loads(line))
+
+
+def _run_blood_stage(blood_bin: str, args: list[str], cwd: Path) -> dict[str, Any]:
+    res = _run_blood(blood_bin, ["stage", *args], cwd)
+    line = res.stdout.strip().splitlines()[-1] if res.stdout.strip() else "{}"
+    return dict(json.loads(line))
+
+
 def run_parity_suite(blood_bin: str) -> int:
     corpus: dict[str, Any] = json.loads(CORPUS_PATH.read_text(encoding="utf-8"))
     failures: list[str] = []
@@ -65,104 +83,83 @@ def run_parity_suite(blood_bin: str) -> int:
 
     with tempfile.TemporaryDirectory(prefix="axiom_parity_") as tmp_dir:
         tmp = Path(tmp_dir)
-        # Config with require_approval_lock=false for isolated parser/vir/verify cases
-        nolock_cfg = tmp / "nolock.json"
-        nolock_cfg.write_text(
-            json.dumps({"require_approval_lock": False, "check_consistency": True}),
-            encoding="utf-8",
-        )
 
-        # 1. Parser parity
+        # 1. Structured Parser Stage Parity (`parse-spec` / `parse-impl`)
         for case in corpus["parser"]:
             cid = case["id"]
             expect_ok = bool(case["expect_ok"])
-            # Python
-            py_ok = True
-            try:
-                if case["kind"] == "spec":
-                    parse_spec(case["source"])
-                else:
-                    parse_impl(case["source"])
-            except ParseError:
-                py_ok = False
+            stage_name = "parse-spec" if case["kind"] == "spec" else "parse-impl"
+            src_path = tmp / f"{cid}.ax"
+            src_path.write_text(case["source"] + "\n", encoding="utf-8")
 
-            # Blood CLI
-            if case["kind"] == "spec":
-                sp = tmp / f"{cid}.spec.ax"
-                sp.write_text(case["source"] + "\n", encoding="utf-8")
-                res = _run_blood(blood_bin, ["refine", str(sp), str(sp)], tmp)
-                bl_ok = res.returncode == 0
-            else:
-                sp = tmp / f"{cid}_stub.spec.ax"
-                im = tmp / f"{cid}.impl.ax"
-                sp.write_text("spec fn min_val() -> i64 ensures { result == i64::MIN }\n", encoding="utf-8")
-                im.write_text(case["source"] + "\n", encoding="utf-8")
-                res = _run_blood(
-                    blood_bin,
-                    ["verify", str(sp), str(im), "--config", str(nolock_cfg)],
-                    tmp,
-                )
-                bl_ok = "axiom parse error:" not in (res.stdout + res.stderr)
+            py_out = _run_py_stage([stage_name, str(src_path)], tmp)
+            bl_out = _run_blood_stage(blood_bin, [stage_name, str(src_path)], tmp)
 
-            if py_ok != expect_ok or bl_ok != expect_ok:
-                failures.append(f"[parser/{cid}] expect={expect_ok}, py={py_ok}, blood={bl_ok}")
+            expected_err = "" if expect_ok else "ParseError"
+            ok = (
+                py_out.get("stage") == stage_name
+                and bl_out.get("stage") == stage_name
+                and py_out.get("accepted") is expect_ok
+                and bl_out.get("accepted") is expect_ok
+                and py_out.get("error_kind") == expected_err
+                and bl_out.get("error_kind") == expected_err
+            )
+            if not ok:
+                failures.append(f"[stage/{stage_name}/{cid}] expect={expect_ok} py={py_out} blood={bl_out}")
             else:
                 passed += 1
 
-        # 2. VIR parity
+        # 2. Structured VIR Stage Parity (`check-vir`)
         for case in corpus["vir"]:
             cid = case["id"]
             expect_ok = bool(case["expect_ok"])
-            py_ok = True
-            try:
-                lower_to_vir(parse_spec(case["spec"]), parse_impl(case["impl"]))
-            except TypeCheckError:
-                py_ok = False
-
             sp = tmp / f"{cid}.spec.ax"
             im = tmp / f"{cid}.impl.ax"
             sp.write_text(case["spec"] + "\n", encoding="utf-8")
             im.write_text(case["impl"] + "\n", encoding="utf-8")
-            res = _run_blood(
-                blood_bin,
-                ["verify", str(sp), str(im), "--config", str(nolock_cfg)],
-                tmp,
+
+            py_out = _run_py_stage(["check-vir", str(sp), str(im)], tmp)
+            bl_out = _run_blood_stage(blood_bin, ["check-vir", str(sp), str(im)], tmp)
+            expected_err = "" if expect_ok else "TypeCheckError"
+            ok = (
+                py_out.get("stage") == "check-vir"
+                and bl_out.get("stage") == "check-vir"
+                and py_out.get("accepted") is expect_ok
+                and bl_out.get("accepted") is expect_ok
+                and py_out.get("error_kind") == expected_err
+                and bl_out.get("error_kind") == expected_err
             )
-            bl_ok = res.returncode == 0
-            if py_ok != expect_ok or bl_ok != expect_ok:
-                failures.append(f"[vir/{cid}] expect={expect_ok}, py={py_ok}, blood={bl_ok}")
+            if not ok:
+                failures.append(f"[stage/check-vir/{cid}] expect={expect_ok} py={py_out} blood={bl_out}")
             else:
                 passed += 1
 
-        # 3. Verify parity
+        # 3. Structured Verification Stage Parity (`verify`)
         for case in corpus["verify"]:
             cid = case["id"]
-            expect_verified = case["expect_status"] == "Verified"
-            sf = parse_spec(case["spec"])
-            im_ast = parse_impl(case["impl"])
-            all_specs = check_spec_file(sf)
-            vir_fns = lower_to_vir(sf, im_ast)
-            py_verified = all(verify_function(f, all_specs).status == VerifyStatus.VERIFIED for f in vir_fns)
-
+            expect_status = str(case["expect_status"])
+            expect_ok = expect_status == "Verified"
             sp = tmp / f"{cid}.spec.ax"
             im = tmp / f"{cid}.impl.ax"
             sp.write_text(case["spec"] + "\n", encoding="utf-8")
             im.write_text(case["impl"] + "\n", encoding="utf-8")
-            res = _run_blood(
-                blood_bin,
-                ["verify", str(sp), str(im), "--config", str(nolock_cfg)],
-                tmp,
+
+            py_out = _run_py_stage(["verify", str(sp), str(im)], tmp)
+            bl_out = _run_blood_stage(blood_bin, ["verify", str(sp), str(im)], tmp)
+            ok = (
+                py_out.get("stage") == "verify"
+                and bl_out.get("stage") == "verify"
+                and py_out.get("accepted") is expect_ok
+                and bl_out.get("accepted") is expect_ok
+                and py_out.get("status") == expect_status
+                and bl_out.get("status") == expect_status
             )
-            bl_verified = res.returncode == 0
-            if py_verified != expect_verified or bl_verified != expect_verified:
-                failures.append(
-                    f"[verify/{cid}] expect={expect_verified}, py={py_verified}, blood={bl_verified}\n"
-                    f"  blood_out={res.stdout.strip()} {res.stderr.strip()}"
-                )
+            if not ok:
+                failures.append(f"[stage/verify/{cid}] expect={expect_status} py={py_out} blood={bl_out}")
             else:
                 passed += 1
 
-        # 4. Refinement parity
+        # 4. Refinement Parity
         for case in corpus["refinement"]:
             cid = case["id"]
             expect_ref = bool(case["expect_refinement"])
@@ -182,7 +179,7 @@ def run_parity_suite(blood_bin: str) -> int:
             else:
                 passed += 1
 
-        # 5. Consistency parity
+        # 5. Consistency Parity
         for case in corpus["consistency"]:
             cid = case["id"]
             expect_cons = bool(case["expect_consistent"])
@@ -232,7 +229,6 @@ def run_parity_suite(blood_bin: str) -> int:
             encoding="utf-8",
         )
 
-        # Blood signs lockfile for spec_a AND spec_a_alpha_renamed
         cfg_p = tmp / "strict.json"
         init_res = _run_blood(blood_bin, ["init-config", "--config", str(cfg_p)], tmp)
         if init_res.returncode != 0:
@@ -287,7 +283,6 @@ def run_parity_suite(blood_bin: str) -> int:
                 bl_reg_hash = bl_lock_a["registry_hash"]
                 bl_sig_a = bl_fn_a["signatures"][0]["signature_hex"]
 
-                # Compute exact Python equivalents using the SAME config_hash!
                 py_sp_a = parse_spec(vec["spec_a"])
                 py_im_a = parse_impl(vec["impl_a"])
                 py_spec_hash = spec_merkle_hash(py_sp_a.functions[0], {"inc": py_sp_a.functions[0]})
@@ -321,7 +316,6 @@ def run_parity_suite(blood_bin: str) -> int:
                     registry_hash=py_reg_hash,
                 )
 
-                # Assert 100% BYTE-IDENTICAL parity across every hash and Ed25519 signature!
                 checks = [
                     ("spec_merkle_hash_exact", bl_fn_a["spec_merkle_hash"] == py_spec_hash == vec["expected_spec_merkle_hash"]),
                     ("spec_merkle_hash_alpha_invariant", bl_fn_b["spec_merkle_hash"] == bl_fn_a["spec_merkle_hash"]),
@@ -331,14 +325,10 @@ def run_parity_suite(blood_bin: str) -> int:
                 ]
                 for cname, ok in checks:
                     if not ok:
-                        failures.append(
-                            f"[interop/{cname}] MISMATCH! bl_spec={bl_fn_a['spec_merkle_hash']} py_spec={py_spec_hash} "
-                            f"bl_reg={bl_reg_hash} py_reg={py_reg_hash} bl_sig={bl_sig_a[:16]} py_sig={py_sig_a[:16]}"
-                        )
+                        failures.append(f"[interop/{cname}] MISMATCH!")
                     else:
                         passed += 1
 
-                # Cross-verify: Blood verifies with --expected-registry-hash, and rejects wrong hash!
                 ver_ok = _run_blood(
                     blood_bin,
                     [
@@ -376,11 +366,8 @@ def run_parity_suite(blood_bin: str) -> int:
                 if ver_ok.returncode == 0 and ver_bad.returncode != 0:
                     passed += 1
                 else:
-                    failures.append(
-                        f"[interop/expected-registry-hash] ok_rc={ver_ok.returncode}, bad_rc={ver_bad.returncode}"
-                    )
+                    failures.append(f"[interop/expected-registry-hash] ok_rc={ver_ok.returncode}, bad_rc={ver_bad.returncode}")
 
-                # Cross-verify Python check_spec_approval on a Python lockfile signed identically
                 py_lock = tmp / "py_a.lock"
                 approve_spec_file(
                     py_sp_a,
@@ -402,6 +389,54 @@ def run_parity_suite(blood_bin: str) -> int:
                 else:
                     failures.append(f"[interop/py-check-approval] failed: {py_ap.errors}")
 
+        # 8. VIR-to-Native Translation Validation:
+        # Compare independent Python Typed VIR interpreter against compiled Blood native binary!
+        tv_spec_src = (
+            "spec fn helper(__call_helper_1: i64) -> i64\n"
+            "    requires { __call_helper_1 >= -100 && __call_helper_1 <= 100 }\n"
+            "    ensures { result == (__call_helper_1 / 2) + (__call_helper_1 % 2) }\n"
+            "spec fn main() -> i64\n"
+            "    ensures { result == 27 }\n"
+        )
+        tv_impl_src = (
+            "fn helper(__call_helper_1: i64) -> i64 {\n"
+            "    let q = __call_helper_1 / 2;\n"
+            "    let r = __call_helper_1 % 2;\n"
+            "    return q + r;\n"
+            "}\n"
+            "fn main() -> i64 {\n"
+            "    let a = helper(-7);\n"
+            "    let a = if a < 0 { a + 31 } else { 0 };\n"
+            "    return a;\n"
+            "}\n"
+        )
+        tv_vir = lower_to_vir(parse_spec(tv_spec_src), parse_impl(tv_impl_src))
+        tv_vir_map = {f.name: f for f in tv_vir}
+        vir_expected = eval_vir_function(tv_vir_map["main"], [], tv_vir_map, enforce_callee_preconds=True)
+
+        tv_sp = tmp / "tv.spec.ax"
+        tv_im = tmp / "tv.impl.ax"
+        tv_lk = tmp / "tv.lock"
+        tv_exe = tmp / ("tv_app.exe" if os.name == "nt" else "tv_app")
+        tv_sp.write_text(tv_spec_src, encoding="utf-8")
+        tv_im.write_text(tv_impl_src, encoding="utf-8")
+        app_tv = _run_blood(blood_bin, ["approve", str(tv_sp), "--lock", str(tv_lk), "--config", str(cfg_p)], tmp)
+        bld_tv = _run_blood(
+            blood_bin,
+            ["build", str(tv_sp), str(tv_im), "--config", str(cfg_p), "--lock", str(tv_lk), "-o", str(tv_exe)],
+            tmp,
+        )
+        if app_tv.returncode != 0 or bld_tv.returncode != 0 or not tv_exe.exists():
+            failures.append(f"[translation-validation/build] failed: {bld_tv.stdout} {bld_tv.stderr}")
+        else:
+            run_tv = subprocess.run([str(tv_exe)], capture_output=True, text=True, timeout=30, check=False)
+            if run_tv.returncode == 0 and run_tv.stdout.strip() == str(vir_expected):
+                passed += 1
+            else:
+                failures.append(
+                    f"[translation-validation/run] VIR={vir_expected}, native_stdout={run_tv.stdout.strip()!r}, rc={run_tv.returncode}"
+                )
+
     print(f"[PARITY] {passed} checks passed, {len(failures)} failed.")
     for f in failures:
         print(f"  FAIL: {f}")
@@ -409,7 +444,7 @@ def run_parity_suite(blood_bin: str) -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Axiom Python <-> Blood Semantic Parity Gate")
+    ap = argparse.ArgumentParser(description="Axiom Python <-> Blood Structured Semantic Parity Gate")
     ap.add_argument("--blood-bin", required=True, help="Path to compiled blood-axiom binary")
     args = ap.parse_args()
     return run_parity_suite(args.blood_bin)

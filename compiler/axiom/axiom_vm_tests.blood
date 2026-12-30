@@ -78,15 +78,16 @@ fn safe_div(a: i64, b: i64) -> i64 {
 }
 """)?
     let vir = lower_to_vir(spec, impl_f)?
-    let env: Map<str, str> = Map.new<str, str>()
-    env.insert("a", "a")
-    env.insert("b", "b")
+    let env: Map<u64, str> = Map.new<u64, str>()
+    env.insert(vir[0].params[0].id, smt_sym(vir[0].params[0].id))
+    env.insert(vir[0].params[1].id, smt_sym(vir[0].params[1].id))
     let safety: Vec<SafetyVc> = []
+    let ctx = VirCallCtx { vir_specs: Map.new<str, VirSpec>() }
     let ret_expr = match vir[0].body[0].clone() {
-        AxiomStmt.Return { value } => expr_to_smt(value, env, true, mut safety)
+        VirStmt.Return { value } => vir_expr_to_smt_ctx(value, env, true, mut safety, mut ctx)
         _ => ""
     }
-    assert ret_expr == smt_trunc_div("a", "b")
+    assert ret_expr == smt_trunc_div("ax_sym_1", "ax_sym_2")
     assert safety.len() == 2
     assert safety[0].label == "div_by_zero"
     assert safety[1].label == "div_overflow"

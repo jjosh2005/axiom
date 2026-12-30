@@ -57,6 +57,13 @@ from axiom.semantics import (
 )
 from axiom.vcgen import VerifyStatus, verify_function
 from axiom.vir import check_spec_file, lower_to_vir
+from axiom.vir_interp import (
+    VirPreconditionTrap,
+    VirRuntimeTrap,
+    check_vir_postconditions,
+    check_vir_preconditions,
+    eval_vir_function,
+)
 
 
 def _solve_smt2_cvc5(smt2: str, timeout_ms: int = 2000) -> str:
@@ -387,21 +394,31 @@ class TestGrammarDifferentialSoundness(unittest.TestCase):
         specs = check_spec_file(sf)
         impl_map = {f.name: f for f in im.functions}
         vir_fns = lower_to_vir(sf, im)
-        target_ir = next(f for f in vir_fns if f.name == "gen_fn")
+        vir_map = {f.name: f for f in vir_fns}
+        target_ir = vir_map["gen_fn"]
 
         vr = verify_function(target_ir, specs, timeout_ms=2500)
         if vr.status == VerifyStatus.UNKNOWN:
             return  # Unknown is sound (never claims Verified)
 
         if vr.status == VerifyStatus.VERIFIED:
-            # Test across boundary & interior values: MUST never trap and MUST satisfy ensures!
+            # Test across boundary & interior values: MUST never trap and MUST satisfy ensures
+            # in BOTH the AST reference interpreter AND the independent Typed VIR interpreter!
             for a, b, f in itertools.product([-10, -1, 0, 1, 2, 10, I64_MIN, I64_MAX], [-1, 0, 1, 2, 5], [False, True]):
                 args: list[Value] = [a, b, f]
                 if not check_preconditions_concrete(specs["gen_fn"], args):
                     continue
+                self.assertTrue(check_vir_preconditions(target_ir, args))
                 ret = _eval_fn_checked_calls(impl_map["gen_fn"], args, impl_map, specs)
+                vir_ret = eval_vir_function(target_ir, args, vir_map, enforce_callee_preconds=True)
+                self.assertEqual(
+                    ret,
+                    vir_ret,
+                    f"AST vs VIR interpreter mismatch on {args}: ast={ret}, vir={vir_ret}\n{impl_src}",
+                )
                 self.assertTrue(
-                    check_postconditions_concrete(specs["gen_fn"], args, ret),
+                    check_postconditions_concrete(specs["gen_fn"], args, ret)
+                    and check_vir_postconditions(target_ir, args, vir_ret),
                     f"SOUNDNESS BUG! Verified program violated postcondition on {args} -> {ret}\n"
                     f"SPEC:\n{spec_src}\nIMPL:\n{impl_src}",
                 )
@@ -435,6 +452,15 @@ class TestGrammarDifferentialSoundness(unittest.TestCase):
             post_ok = check_postconditions_concrete(specs["gen_fn"], args_ce, ret)
         except (RuntimeTrap, CalleePrecondTrap):
             trapped = True
+        vir_trapped = False
+        vir_post_ok = True
+        try:
+            vir_ret = eval_vir_function(target_ir, args_ce, vir_map, enforce_callee_preconds=True)
+            vir_post_ok = check_vir_postconditions(target_ir, args_ce, vir_ret)
+        except (VirRuntimeTrap, VirPreconditionTrap):
+            vir_trapped = True
+        self.assertEqual(trapped, vir_trapped)
+        self.assertEqual(post_ok, vir_post_ok)
         self.assertTrue(
             trapped or not post_ok,
             f"SPURIOUS REFUTATION! Z3 counterexample {ce} ({refuted[0].label}) succeeded cleanly!\n"

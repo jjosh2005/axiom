@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
 
 from .governance import GovernanceError, generate_ed25519_keypair, load_key_registry, registry_canonical_hash, revoke_key
-from .parser import parse_impl, parse_spec
+from .parser import ParseError, parse_impl, parse_spec
 from .proof_checker import certify_verify_results
 from .sis import (
     ConsistencyStatus,
@@ -20,7 +21,7 @@ from .sis import (
     write_proof_artifact,
 )
 from .vcgen import VerifyStatus, verify_function
-from .vir import check_spec_file, lower_to_vir
+from .vir import TypeCheckError, check_spec_file, lower_to_vir
 
 
 def cmd_keygen(args: argparse.Namespace) -> int:
@@ -245,6 +246,66 @@ def cmd_check_proof(args: argparse.Namespace) -> int:
     return 1
 
 
+def cmd_stage(args: argparse.Namespace) -> int:
+    stage = str(args.stage_name)
+    out: dict[str, object]
+    try:
+        if stage == "parse-spec":
+            parse_spec(Path(args.file1).read_text(encoding="utf-8"))
+            out = {"stage": stage, "accepted": True, "status": "Parsed", "error_kind": "", "detail": ""}
+        elif stage == "parse-impl":
+            parse_impl(Path(args.file1).read_text(encoding="utf-8"))
+            out = {"stage": stage, "accepted": True, "status": "Parsed", "error_kind": "", "detail": ""}
+        elif stage in ("check-vir", "verify"):
+            if not args.file2:
+                out = {
+                    "stage": stage,
+                    "accepted": False,
+                    "status": "",
+                    "error_kind": "IoError",
+                    "detail": f"stage '{stage}' requires SPEC.ax IMPL.ax",
+                }
+            else:
+                sf = parse_spec(Path(args.file1).read_text(encoding="utf-8"))
+                im = parse_impl(Path(args.file2).read_text(encoding="utf-8"))
+                all_specs = check_spec_file(sf)
+                vir_fns = lower_to_vir(sf, im)
+                if stage == "check-vir":
+                    out = {"stage": stage, "accepted": True, "status": "Lowered", "error_kind": "", "detail": ""}
+                else:
+                    overall = VerifyStatus.VERIFIED
+                    for fn_ir in vir_fns:
+                        vr = verify_function(fn_ir, all_specs)
+                        if vr.status == VerifyStatus.REFUTED:
+                            overall = VerifyStatus.REFUTED
+                            break
+                        if vr.status == VerifyStatus.UNKNOWN:
+                            overall = VerifyStatus.UNKNOWN
+                    out = {
+                        "stage": stage,
+                        "accepted": overall == VerifyStatus.VERIFIED,
+                        "status": overall.value,
+                        "error_kind": "",
+                        "detail": "",
+                    }
+        else:
+            out = {
+                "stage": stage,
+                "accepted": False,
+                "status": "",
+                "error_kind": "UsageError",
+                "detail": f"unknown stage '{stage}'",
+            }
+    except ParseError as exc:
+        out = {"stage": stage, "accepted": False, "status": "", "error_kind": "ParseError", "detail": str(exc)}
+    except TypeCheckError as exc:
+        out = {"stage": stage, "accepted": False, "status": "", "error_kind": "TypeCheckError", "detail": str(exc)}
+    except OSError as exc:
+        out = {"stage": stage, "accepted": False, "status": "", "error_kind": "IoError", "detail": str(exc)}
+    print(json.dumps(out))
+    return 0 if out["accepted"] else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="axiom", description="Axiom v0.3 Verifier & SIS CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -316,6 +377,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Reject SolverVerified manifests unless independently ProofChecked via Carcara",
     )
     p_chk.set_defaults(func=cmd_check_proof)
+
+    p_stg = sub.add_parser("stage", help="Run a single compiler stage and emit structured JSON")
+    p_stg.add_argument("stage_name", choices=["parse-spec", "parse-impl", "check-vir", "verify"])
+    p_stg.add_argument("file1")
+    p_stg.add_argument("file2", nargs="?", default=None)
+    p_stg.set_defaults(func=cmd_stage)
 
     args = parser.parse_args(argv)
     return int(args.func(args))
