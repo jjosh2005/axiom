@@ -772,5 +772,83 @@ fn main() -> i64 { return helper(41); }
         let dec_bad = std.json.decode<StageOutput>(st_bad.trim())?
         assert !dec_bad.accepted
         assert dec_bad.error_kind == "ParseError"
+
+        // 4. Fail-closed VIR invariant validator rejects corrupted VerifiedFnIR before VC gen and codegen
+        let p_x = VirSymbol { id: 1u64, source_name: "x", type_name: "i64" }
+        let loc_y = VirSymbol { id: 2u64, source_name: "y", type_name: "i64" }
+        let empty_specs = check_spec_file(parse_spec("spec fn f(x: i64) -> i64 ensures { result == x }")?)?
+
+        // 4a. VirVar claiming bool for an i64 SymbolId
+        let bad_ty = VerifiedFnIR {
+            name: "f",
+            params: [p_x.clone()],
+            symbols: [p_x.clone()],
+            ret_type: "i64",
+            spec_effects: [],
+            impl_effects: [],
+            modifies: [],
+            preconds: [],
+            postconds: [],
+            impl_preconds: [],
+            body: [VirStmt.Return { value: VirExpr.Var { sym_id: 1u64, type_name: "bool" } }],
+        }
+        assert (try validate_vir_fn(bad_ty, empty_specs)).is_err()
+        assert (try verify_function_with_specs(bad_ty, empty_specs, false)).is_err()
+        assert (try emit_blood_program([bad_ty], "f")).is_err()
+
+        // 4b. Out-of-scope SymbolId leaked after VirBranch
+        let bad_scope = VerifiedFnIR {
+            name: "f",
+            params: [p_x.clone()],
+            symbols: [p_x.clone(), loc_y],
+            ret_type: "i64",
+            spec_effects: [],
+            impl_effects: [],
+            modifies: [],
+            preconds: [],
+            postconds: [],
+            impl_preconds: [],
+            body: [
+                VirStmt.Branch {
+                    cond: VirExpr.ConstBool { value: true },
+                    then_body: [VirStmt.Bind { sym_id: 2u64, type_name: "i64", value: VirExpr.ConstI64 { value: 7i64 } }],
+                    else_body: [],
+                },
+                VirStmt.Return { value: VirExpr.Var { sym_id: 2u64, type_name: "i64" } },
+            ],
+        }
+        assert (try validate_vir_fn(bad_scope, empty_specs)).is_err()
+
+        // 4c. Reserved RESULT_SYM_ID (0) used in body
+        let bad_res = VerifiedFnIR {
+            name: "f",
+            params: [p_x.clone()],
+            symbols: [p_x.clone()],
+            ret_type: "i64",
+            spec_effects: [],
+            impl_effects: [],
+            modifies: [],
+            preconds: [],
+            postconds: [],
+            impl_preconds: [],
+            body: [VirStmt.Return { value: VirExpr.Var { sym_id: RESULT_SYM_ID, type_name: "i64" } }],
+        }
+        assert (try validate_vir_fn(bad_res, empty_specs)).is_err()
+
+        // 4d. Duplicate SymbolId in fn.symbols
+        let bad_dup = VerifiedFnIR {
+            name: "f",
+            params: [p_x.clone()],
+            symbols: [p_x.clone(), VirSymbol { id: 1u64, source_name: "dup", type_name: "i64" }],
+            ret_type: "i64",
+            spec_effects: [],
+            impl_effects: [],
+            modifies: [],
+            preconds: [],
+            postconds: [],
+            impl_preconds: [],
+            body: [VirStmt.Return { value: VirExpr.Var { sym_id: 1u64, type_name: "i64" } }],
+        }
+        assert (try validate_vir_fn(bad_dup, empty_specs)).is_err()
     }
 }

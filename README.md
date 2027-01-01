@@ -4,7 +4,7 @@
 
 **An experimental systems-language compiler extension for contract verification and specification integrity, built on [Blood](https://github.com/anomalyco/blood), Z3, cvc5, and Carcara.**
 
-> **Status:** Experimental research prototype (`v0.3`). Implements separate `.spec.ax` / `.impl.ax` compilation, static type & effect checking, checked `i64` arithmetic VCs, inter-procedural contract composition, Z3 + `cvc5` dual-solver verification, independent Alethe proof-certificate checking via **Carcara**, RFC 8032 **Ed25519-signed** `.sis.lock` approvals with `m-of-n` threshold key registries, transactional refinement-gated approvals, hashed `axiom.json` configs, contracted OS/network/thread stdlib bindings, and native compilation via Blood's LLVM backend.
+> **Status:** Experimental research prototype (`v0.4`). Implements separate `.spec.ax` / `.impl.ax` compilation, independent `SymbolId`-based Typed VIR with fail-closed `validate_vir` invariant checking, a machine-checked **Lean 4.37.1** whole-function symbolic-execution & VC soundness proof (`formal/AxiomCore.lean`, all 21 `VirExpr` + 4 `VirStmt` constructors, zero `sorry`s), an automated 3-way Python↔Blood↔Lean constructor drift gate, systematic VIR-to-native translation validation, Z3 + `cvc5` dual-solver verification, independent Alethe proof-certificate checking via **Carcara**, RFC 8032 **Ed25519-signed** `.sis.lock` approvals with `m-of-n` threshold key registries, transactional refinement-gated approvals, hashed `axiom.json` configs, contracted OS/network/thread stdlib bindings, and native compilation via Blood's LLVM backend.
 
 ---
 
@@ -46,10 +46,12 @@ axiom/
 │   └── AXIOM_SPEC_v0.2.md              # Historical v0.2 design specification
 ├── CONTRIBUTING.md                     # Contributor setup, tracks & soundness rules
 ├── formal/
-│   └── AxiomCore.lean                  # Mechanized Lean 4 core VC soundness & symbol disjointness proof
+│   └── AxiomCore.lean                  # Mechanized Lean 4 whole-function symbolic-execution & VC soundness proof
 ├── conformance/
-│   ├── corpus.json                     # Shared Python <-> Blood structured-stage parity corpus
-│   └── check_parity.py                 # Mandatory CI structured-stage parity & translation validation gate
+│   ├── corpus.json                     # Shared Python <-> Blood adversarial structured-stage parity corpus
+│   ├── check_parity.py                 # Mandatory CI structured-stage parity & Ed25519 interop gate
+│   ├── translation_validate.py         # Systematic multi-program VIR-to-native & runtime-trap validation suite
+│   └── check_vir_matrix.py             # Mandatory 3-way Python <-> Blood <-> Lean VIR constructor drift gate
 ├── compiler/
 │   └── axiom/                          # Native Blood compiler extension (namespace blood.axiom;)
 │       ├── ast.blood                   # AST nodes and error types

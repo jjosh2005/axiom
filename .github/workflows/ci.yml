@@ -47,7 +47,7 @@ jobs:
         run: mypy --strict --ignore-missing-imports prototype-py/src
 
       - name: Ruff strict lint & security rules
-        run: ruff check --select E,F,W,B,S,C4,SIM,RET,UP,ARG,RUF --ignore E501 prototype-py/src
+        run: ruff check --select E,F,W,B,S,C4,SIM,RET,UP,ARG,RUF --ignore E501 prototype-py/src conformance/*.py
 
       - name: Bandit static security scan (all severities)
         run: bandit -r prototype-py/src -l
@@ -158,11 +158,12 @@ jobs:
         working-directory: /tmp/blood-fork
         run: blood --db /tmp/blood-ci-db test --engine vm --fuzz 10s -k "random token soup" compiler/axiom/axiom_vm_tests.blood
 
-      - name: Build blood-axiom native compiler, run Python-Blood parity gate & signed net_app build
+      - name: Build blood-axiom native compiler, run Python-Blood parity gate, translation validation & signed net_app build
         working-directory: /tmp/blood-fork
         run: |
           blood --db /tmp/blood-ci-db build --dev blood.drive.main -o /tmp/blood-fork/blood-axiom
           python3 "$GITHUB_WORKSPACE/conformance/check_parity.py" --blood-bin /tmp/blood-fork/blood-axiom
+          python3 "$GITHUB_WORKSPACE/conformance/translation_validate.py" --blood-bin /tmp/blood-fork/blood-axiom --blood-compiler "$(command -v blood)"
           cp "$GITHUB_WORKSPACE/examples/axiom.json" /tmp/ci_axiom.json
           KEYGEN_OUT=$(/tmp/blood-fork/blood-axiom axiom keygen --id ci-alice --out-key /tmp/ci_alice.key --keys /tmp/ci_team.keys.json --min-approvals 1)
           echo "$KEYGEN_OUT"
@@ -226,8 +227,9 @@ jobs:
           echo "$LEAN_BIN_DIR" >> "$GITHUB_PATH"
           "$LEAN_BIN_DIR/lean" --version
 
-      - name: Typecheck formal/AxiomCore.lean with zero sorry
+      - name: Verify Python-Blood-Lean VIR constructor drift gate & typecheck formal/AxiomCore.lean (zero sorry)
         run: |
+          python3 conformance/check_vir_matrix.py
           if grep -En '\bsorry\b' formal/AxiomCore.lean; then
             echo "ERROR: formal/AxiomCore.lean contains sorry!"
             exit 1

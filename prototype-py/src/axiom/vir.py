@@ -729,4 +729,346 @@ def lower_to_vir(spec_file: SpecFile, impl_file: ImplFile) -> list[VerifiedFnIR]
         )
 
     _check_call_graph_soundness(vir_list)
+    validate_vir(vir_list, specs)
     return vir_list
+
+
+def _validate_vir_expr(
+    expr: VirExpr,
+    scope: dict[int, str],
+    fn_sigs: dict[str, tuple[tuple[str, ...], str, set[str]]] | None,
+    allowed_effects: set[str],
+    *,
+    allow_calls: bool,
+    fn_name: str,
+) -> str:
+    """Validates all typing, scope, and call invariants of a Typed VIR expression."""
+    if isinstance(expr, VirConstI64):
+        return "i64"
+    if isinstance(expr, VirConstBool):
+        return "bool"
+    if isinstance(expr, VirVar):
+        if expr.type_name not in VALID_TYPES:
+            raise TypeCheckError(
+                f"VIR invariant violation in {fn_name!r}: VirVar sym_id={expr.sym_id} has invalid type {expr.type_name!r}"
+            )
+        if expr.sym_id not in scope:
+            raise TypeCheckError(
+                f"VIR invariant violation in {fn_name!r}: VirVar references out-of-scope sym_id={expr.sym_id}"
+            )
+        expected_ty = scope[expr.sym_id]
+        if expr.type_name != expected_ty:
+            raise TypeCheckError(
+                f"VIR invariant violation in {fn_name!r}: VirVar sym_id={expr.sym_id} claims type "
+                f"{expr.type_name!r} but symbol has type {expected_ty!r}"
+            )
+        return expected_ty
+    if isinstance(expr, VirCheckedNeg):
+        ot = _validate_vir_expr(expr.operand, scope, fn_sigs, allowed_effects, allow_calls=allow_calls, fn_name=fn_name)
+        if ot != "i64":
+            raise TypeCheckError(f"VIR invariant violation in {fn_name!r}: VirCheckedNeg expects i64, got {ot}")
+        return "i64"
+    if isinstance(expr, VirBoolNot):
+        ot = _validate_vir_expr(expr.operand, scope, fn_sigs, allowed_effects, allow_calls=allow_calls, fn_name=fn_name)
+        if ot != "bool":
+            raise TypeCheckError(f"VIR invariant violation in {fn_name!r}: VirBoolNot expects bool, got {ot}")
+        return "bool"
+    if isinstance(
+        expr,
+        (VirCheckedAdd, VirCheckedSub, VirCheckedMul, VirCheckedTruncDiv, VirCheckedTruncMod),
+    ):
+        lt = _validate_vir_expr(expr.left, scope, fn_sigs, allowed_effects, allow_calls=allow_calls, fn_name=fn_name)
+        rt = _validate_vir_expr(expr.right, scope, fn_sigs, allowed_effects, allow_calls=allow_calls, fn_name=fn_name)
+        if lt != "i64" or rt != "i64":
+            raise TypeCheckError(
+                f"VIR invariant violation in {fn_name!r}: {type(expr).__name__} expects (i64, i64), got ({lt}, {rt})"
+            )
+        return "i64"
+    if isinstance(expr, (VirLt, VirLe, VirGt, VirGe)):
+        lt = _validate_vir_expr(expr.left, scope, fn_sigs, allowed_effects, allow_calls=allow_calls, fn_name=fn_name)
+        rt = _validate_vir_expr(expr.right, scope, fn_sigs, allowed_effects, allow_calls=allow_calls, fn_name=fn_name)
+        if lt != "i64" or rt != "i64":
+            raise TypeCheckError(
+                f"VIR invariant violation in {fn_name!r}: {type(expr).__name__} expects (i64, i64), got ({lt}, {rt})"
+            )
+        return "bool"
+    if isinstance(expr, (VirEq, VirNe)):
+        lt = _validate_vir_expr(expr.left, scope, fn_sigs, allowed_effects, allow_calls=allow_calls, fn_name=fn_name)
+        rt = _validate_vir_expr(expr.right, scope, fn_sigs, allowed_effects, allow_calls=allow_calls, fn_name=fn_name)
+        if lt != rt:
+            raise TypeCheckError(
+                f"VIR invariant violation in {fn_name!r}: {type(expr).__name__} operand type mismatch ({lt} vs {rt})"
+            )
+        return "bool"
+    if isinstance(expr, (VirShortAnd, VirShortOr, VirImplies)):
+        lt = _validate_vir_expr(expr.left, scope, fn_sigs, allowed_effects, allow_calls=allow_calls, fn_name=fn_name)
+        rt = _validate_vir_expr(expr.right, scope, fn_sigs, allowed_effects, allow_calls=allow_calls, fn_name=fn_name)
+        if lt != "bool" or rt != "bool":
+            raise TypeCheckError(
+                f"VIR invariant violation in {fn_name!r}: {type(expr).__name__} expects (bool, bool), got ({lt}, {rt})"
+            )
+        return "bool"
+    if isinstance(expr, VirSelect):
+        if expr.type_name not in VALID_TYPES:
+            raise TypeCheckError(
+                f"VIR invariant violation in {fn_name!r}: VirSelect has invalid type {expr.type_name!r}"
+            )
+        ct = _validate_vir_expr(expr.cond, scope, fn_sigs, allowed_effects, allow_calls=allow_calls, fn_name=fn_name)
+        if ct != "bool":
+            raise TypeCheckError(f"VIR invariant violation in {fn_name!r}: VirSelect condition must be bool, got {ct}")
+        tt = _validate_vir_expr(
+            expr.then_expr, scope, fn_sigs, allowed_effects, allow_calls=allow_calls, fn_name=fn_name
+        )
+        et = _validate_vir_expr(
+            expr.else_expr, scope, fn_sigs, allowed_effects, allow_calls=allow_calls, fn_name=fn_name
+        )
+        if tt != expr.type_name or et != expr.type_name:
+            raise TypeCheckError(
+                f"VIR invariant violation in {fn_name!r}: VirSelect claims {expr.type_name}, got arms ({tt}, {et})"
+            )
+        return expr.type_name
+    if isinstance(expr, VirCall):
+        if not allow_calls:
+            raise TypeCheckError(
+                f"VIR invariant violation in {fn_name!r}: VirCall to {expr.callee!r} forbidden in contract"
+            )
+        if expr.ret_type not in VALID_TYPES:
+            raise TypeCheckError(
+                f"VIR invariant violation in {fn_name!r}: VirCall {expr.callee!r} has invalid ret_type {expr.ret_type!r}"
+            )
+        arg_types = [
+            _validate_vir_expr(arg, scope, fn_sigs, allowed_effects, allow_calls=allow_calls, fn_name=fn_name)
+            for arg in expr.args
+        ]
+        if fn_sigs is not None:
+            if expr.callee not in fn_sigs:
+                raise TypeCheckError(
+                    f"VIR invariant violation in {fn_name!r}: VirCall references unknown callee {expr.callee!r}"
+                )
+            exp_params, exp_ret, callee_effs = fn_sigs[expr.callee]
+            if len(arg_types) != len(exp_params):
+                raise TypeCheckError(
+                    f"VIR invariant violation in {fn_name!r}: VirCall {expr.callee!r} expects "
+                    f"{len(exp_params)} args, got {len(arg_types)}"
+                )
+            for idx, (act_t, exp_t) in enumerate(zip(arg_types, exp_params, strict=True)):
+                if act_t != exp_t:
+                    raise TypeCheckError(
+                        f"VIR invariant violation in {fn_name!r}: VirCall {expr.callee!r} arg {idx} "
+                        f"expects {exp_t}, got {act_t}"
+                    )
+            if expr.ret_type != exp_ret:
+                raise TypeCheckError(
+                    f"VIR invariant violation in {fn_name!r}: VirCall {expr.callee!r} claims ret_type "
+                    f"{expr.ret_type}, callee returns {exp_ret}"
+                )
+            if not callee_effs.issubset(allowed_effects):
+                missing = sorted(callee_effs - allowed_effects)
+                raise TypeCheckError(
+                    f"VIR invariant violation in {fn_name!r}: VirCall {expr.callee!r} requires undeclared effects {missing}"
+                )
+        return expr.ret_type
+    raise TypeCheckError(f"VIR invariant violation in {fn_name!r}: unsupported VIR expr {type(expr).__name__}")
+
+
+def _validate_vir_stmts(
+    stmts: tuple[VirStmt, ...],
+    scope: dict[int, str],
+    declared_syms: dict[int, VirSymbol],
+    bound_ids: set[int],
+    ret_type: str,
+    fn_sigs: dict[str, tuple[tuple[str, ...], str, set[str]]] | None,
+    allowed_effects: set[str],
+    fn_name: str,
+) -> bool:
+    """Validates lexical scoping, symbol uniqueness, types, and return coverage of VIR statements."""
+    local_scope = dict(scope)
+    guaranteed_return = False
+    for stmt in stmts:
+        if isinstance(stmt, VirBind):
+            if stmt.sym_id < 1:
+                raise TypeCheckError(
+                    f"VIR invariant violation in {fn_name!r}: VirBind uses reserved sym_id={stmt.sym_id}"
+                )
+            if stmt.type_name not in VALID_TYPES:
+                raise TypeCheckError(
+                    f"VIR invariant violation in {fn_name!r}: VirBind sym_id={stmt.sym_id} has invalid type {stmt.type_name!r}"
+                )
+            if stmt.sym_id not in declared_syms:
+                raise TypeCheckError(
+                    f"VIR invariant violation in {fn_name!r}: VirBind sym_id={stmt.sym_id} not declared in fn.symbols"
+                )
+            if declared_syms[stmt.sym_id].type_name != stmt.type_name:
+                raise TypeCheckError(
+                    f"VIR invariant violation in {fn_name!r}: VirBind sym_id={stmt.sym_id} type {stmt.type_name!r} "
+                    f"does not match symbol table type {declared_syms[stmt.sym_id].type_name!r}"
+                )
+            if stmt.sym_id in bound_ids:
+                raise TypeCheckError(
+                    f"VIR invariant violation in {fn_name!r}: duplicate binding for sym_id={stmt.sym_id}"
+                )
+            vt = _validate_vir_expr(
+                stmt.value, local_scope, fn_sigs, allowed_effects, allow_calls=True, fn_name=fn_name
+            )
+            if vt != stmt.type_name:
+                raise TypeCheckError(
+                    f"VIR invariant violation in {fn_name!r}: VirBind sym_id={stmt.sym_id} declared "
+                    f"{stmt.type_name}, got value of type {vt}"
+                )
+            bound_ids.add(stmt.sym_id)
+            local_scope[stmt.sym_id] = stmt.type_name
+        elif isinstance(stmt, VirDiscard):
+            _validate_vir_expr(
+                stmt.value, local_scope, fn_sigs, allowed_effects, allow_calls=True, fn_name=fn_name
+            )
+        elif isinstance(stmt, VirBranch):
+            ct = _validate_vir_expr(
+                stmt.cond, local_scope, fn_sigs, allowed_effects, allow_calls=True, fn_name=fn_name
+            )
+            if ct != "bool":
+                raise TypeCheckError(
+                    f"VIR invariant violation in {fn_name!r}: VirBranch condition must be bool, got {ct}"
+                )
+            then_ret = _validate_vir_stmts(
+                stmt.then_body, local_scope, declared_syms, bound_ids, ret_type, fn_sigs, allowed_effects, fn_name
+            )
+            else_ret = (
+                _validate_vir_stmts(
+                    stmt.else_body, local_scope, declared_syms, bound_ids, ret_type, fn_sigs, allowed_effects, fn_name
+                )
+                if stmt.else_body
+                else False
+            )
+            if then_ret and else_ret:
+                guaranteed_return = True
+        elif isinstance(stmt, VirReturn):
+            rt = _validate_vir_expr(
+                stmt.value, local_scope, fn_sigs, allowed_effects, allow_calls=True, fn_name=fn_name
+            )
+            if rt != ret_type:
+                raise TypeCheckError(
+                    f"VIR invariant violation in {fn_name!r}: VirReturn expects {ret_type}, got {rt}"
+                )
+            guaranteed_return = True
+        else:
+            raise TypeCheckError(f"VIR invariant violation in {fn_name!r}: unsupported VIR stmt {type(stmt).__name__}")
+    return guaranteed_return
+
+
+def validate_vir_fn(
+    fn_ir: VerifiedFnIR,
+    all_specs: dict[str, FnSpec] | None = None,
+) -> None:
+    """Fail-closed structural, typing, and scoping invariant validator for a single `VerifiedFnIR`.
+
+    Ensures invalid or manually corrupted VIR nodes (e.g. mismatched `VirVar.type_name`,
+    out-of-scope `SymbolId`, duplicate `SymbolId`, reserved `RESULT_SYM_ID` in body, wrong
+    return type, or ill-typed `VirCall`) can never reach the VC generator or code generator.
+    """
+    if fn_ir.ret_type not in VALID_TYPES:
+        raise TypeCheckError(
+            f"VIR invariant violation in {fn_ir.name!r}: invalid return type {fn_ir.ret_type!r}"
+        )
+    spec_effs = set(fn_ir.spec_effects)
+    impl_effs = set(fn_ir.impl_effects)
+    if not impl_effs.issubset(spec_effs):
+        extra = sorted(impl_effs - spec_effs)
+        raise TypeCheckError(
+            f"VIR invariant violation in {fn_ir.name!r}: impl_effects {extra} not subset of spec_effects"
+        )
+
+    declared_syms: dict[int, VirSymbol] = {}
+    for sym in fn_ir.symbols:
+        if sym.id < 1:
+            raise TypeCheckError(
+                f"VIR invariant violation in {fn_ir.name!r}: symbol {sym.source_name!r} uses reserved sym_id={sym.id}"
+            )
+        if sym.type_name not in VALID_TYPES:
+            raise TypeCheckError(
+                f"VIR invariant violation in {fn_ir.name!r}: symbol sym_id={sym.id} has invalid type {sym.type_name!r}"
+            )
+        if sym.id in declared_syms:
+            raise TypeCheckError(
+                f"VIR invariant violation in {fn_ir.name!r}: duplicate symbol sym_id={sym.id} in fn.symbols"
+            )
+        declared_syms[sym.id] = sym
+
+    param_scope: dict[int, str] = {}
+    for p in fn_ir.params:
+        if p.id < 1:
+            raise TypeCheckError(
+                f"VIR invariant violation in {fn_ir.name!r}: parameter {p.source_name!r} uses reserved sym_id={p.id}"
+            )
+        if p.id in param_scope:
+            raise TypeCheckError(
+                f"VIR invariant violation in {fn_ir.name!r}: duplicate parameter sym_id={p.id}"
+            )
+        if p.id not in declared_syms:
+            raise TypeCheckError(
+                f"VIR invariant violation in {fn_ir.name!r}: parameter sym_id={p.id} missing from fn.symbols"
+            )
+        decl = declared_syms[p.id]
+        if decl.type_name != p.type_name:
+            raise TypeCheckError(
+                f"VIR invariant violation in {fn_ir.name!r}: parameter sym_id={p.id} type {p.type_name!r} "
+                f"mismatches symbol table {decl.type_name!r}"
+            )
+        param_scope[p.id] = p.type_name
+
+    for mod_id in fn_ir.modifies:
+        if mod_id not in param_scope:
+            raise TypeCheckError(
+                f"VIR invariant violation in {fn_ir.name!r}: modifies references non-parameter sym_id={mod_id}"
+            )
+
+    fn_sigs: dict[str, tuple[tuple[str, ...], str, set[str]]] | None = None
+    if all_specs is not None:
+        fn_sigs = {
+            name: (tuple(p.type_name for p in sp.params), sp.ret_type, set(sp.effects))
+            for name, sp in all_specs.items()
+        }
+
+    for req in fn_ir.requires:
+        rt = _validate_vir_expr(req, param_scope, fn_sigs, set(), allow_calls=False, fn_name=fn_ir.name)
+        if rt != "bool":
+            raise TypeCheckError(
+                f"VIR invariant violation in {fn_ir.name!r}: requires clause must be bool, got {rt}"
+            )
+    for req in fn_ir.impl_requires:
+        rt = _validate_vir_expr(req, param_scope, fn_sigs, set(), allow_calls=False, fn_name=fn_ir.name)
+        if rt != "bool":
+            raise TypeCheckError(
+                f"VIR invariant violation in {fn_ir.name!r}: impl_requires clause must be bool, got {rt}"
+            )
+
+    ens_scope = dict(param_scope)
+    ens_scope[RESULT_SYM_ID] = fn_ir.ret_type
+    for ens in fn_ir.ensures:
+        et = _validate_vir_expr(ens, ens_scope, fn_sigs, set(), allow_calls=False, fn_name=fn_ir.name)
+        if et != "bool":
+            raise TypeCheckError(
+                f"VIR invariant violation in {fn_ir.name!r}: ensures clause must be bool, got {et}"
+            )
+
+    bound_ids: set[int] = set(param_scope.keys())
+    returns_all = _validate_vir_stmts(
+        fn_ir.body, param_scope, declared_syms, bound_ids, fn_ir.ret_type, fn_sigs, impl_effs, fn_ir.name
+    )
+    if not returns_all:
+        raise TypeCheckError(
+            f"VIR invariant violation in {fn_ir.name!r}: body does not return on all control-flow paths"
+        )
+
+
+def validate_vir(
+    vir_fns: list[VerifiedFnIR],
+    all_specs: dict[str, FnSpec] | None = None,
+) -> None:
+    """Fail-closed invariant validation for a complete list of `VerifiedFnIR` functions."""
+    seen: set[str] = set()
+    for fn_ir in vir_fns:
+        if fn_ir.name in seen:
+            raise TypeCheckError(f"VIR invariant violation: duplicate function {fn_ir.name!r}")
+        seen.add(fn_ir.name)
+        validate_vir_fn(fn_ir, all_specs)
+    _check_call_graph_soundness(vir_fns)

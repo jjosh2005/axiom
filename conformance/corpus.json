@@ -1,5 +1,5 @@
 {
-  "schema_version": "0.3.3",
+  "schema_version": "0.4.0",
   "description": "Shared Python <-> Native Blood structured-stage conformance corpus for Axiom.",
   "parser": [
     {
@@ -209,6 +209,54 @@
       "spec": "spec fn assert_nz(x: i64) -> i64 ensures { x != 0 && result == 0 }\nspec fn caller(x: i64) -> i64 ensures { result >= i64::MIN }",
       "impl": "fn assert_nz(x: i64) -> i64 { return 0; }\nfn caller(x: i64) -> i64 { let q = 10 / x; let _k = assert_nz(x); return q; }",
       "expect_status": "Refuted"
+    },
+    {
+      "id": "verify_ok_nested_conditional_calls",
+      "spec": "spec fn pos_inc(x: i64) -> i64 requires { x > 0 && x < i64::MAX } ensures { result == x + 1 }\nspec fn neg_dec(x: i64) -> i64 requires { x < 0 && x > i64::MIN } ensures { result == x - 1 }\nspec fn dispatch(x: i64) -> i64 requires { x > i64::MIN && x < i64::MAX } ensures { (x > 0 => result == x + 1) && (x < 0 => result == x - 1) && (x == 0 => result == 0) }",
+      "impl": "fn pos_inc(x: i64) -> i64 { return x + 1; }\nfn neg_dec(x: i64) -> i64 { return x - 1; }\nfn dispatch(x: i64) -> i64 { return if x > 0 { pos_inc(x) } else { if x < 0 { neg_dec(x) } else { 0 } }; }",
+      "expect_status": "Verified"
+    },
+    {
+      "id": "verify_ok_branch_scoped_shadowing_no_leak",
+      "spec": "spec fn no_leak(x: i64, f: bool) -> i64 ensures { result == x }",
+      "impl": "fn no_leak(x: i64, f: bool) -> i64 { if f { let x = 99; } return x; }",
+      "expect_status": "Verified"
+    },
+    {
+      "id": "verify_refute_branch_scoped_shadowing_assumed_leak",
+      "spec": "spec fn leak_claim(x: i64, f: bool) -> i64 ensures { f => result == 99 }",
+      "impl": "fn leak_claim(x: i64, f: bool) -> i64 { if f { let x = 99; } return x; }",
+      "expect_status": "Refuted"
+    },
+    {
+      "id": "verify_refute_repeated_underspecified_calls_distinct",
+      "spec": "spec fn bounded(x: i64) -> i64 ensures { result >= 0 && result <= 10 }\nspec fn diff(x: i64) -> i64 ensures { result == 0 }",
+      "impl": "fn bounded(x: i64) -> i64 { return if x >= 0 && x <= 10 { x } else { 0 }; }\nfn diff(x: i64) -> i64 { let a = bounded(x); let b = bounded(x); return a - b; }",
+      "expect_status": "Refuted"
+    },
+    {
+      "id": "verify_refute_multi_trap_partial_guard",
+      "spec": "spec fn partial(a: i64, b: i64, c: i64, d: i64) -> i64 requires { b != 0 && !(a == i64::MIN && b == -1) && a >= -1000 && a <= 1000 } ensures { result >= i64::MIN }",
+      "impl": "fn partial(a: i64, b: i64, c: i64, d: i64) -> i64 { return (a / b) + (c % d); }",
+      "expect_status": "Refuted"
+    },
+    {
+      "id": "verify_ok_multi_trap_full_guard",
+      "spec": "spec fn full_guard(a: i64, b: i64, c: i64, d: i64) -> i64 requires { b != 0 && d != 0 && a >= -1000 && a <= 1000 && c >= -1000 && c <= 1000 } ensures { result >= -2000 && result <= 2000 }",
+      "impl": "fn full_guard(a: i64, b: i64, c: i64, d: i64) -> i64 { return (a / b) + (c % d); }",
+      "expect_status": "Verified"
+    },
+    {
+      "id": "verify_ok_call_postcond_guards_subsequent_div",
+      "spec": "spec fn get_nz(x: i64) -> i64 ensures { result > 0 && result <= 100 }\nspec fn div_by_callee(x: i64) -> i64 ensures { result >= 0 && result <= 10 }",
+      "impl": "fn get_nz(x: i64) -> i64 { return if x > 0 && x <= 100 { x } else { 1 }; }\nfn div_by_callee(x: i64) -> i64 { let d = get_nz(x); return 10 / d; }",
+      "expect_status": "Verified"
+    },
+    {
+      "id": "verify_ok_single_path_precondition",
+      "spec": "spec fn pos_only(x: i64) -> i64 requires { x > 0 } ensures { result == x }\nspec fn clamp_pos(x: i64) -> i64 ensures { result >= 0 }",
+      "impl": "fn pos_only(x: i64) -> i64 { return x; }\nfn clamp_pos(x: i64) -> i64 { if x > 0 { return pos_only(x); } else { return 0; } }",
+      "expect_status": "Verified"
     }
   ],
   "refinement": [

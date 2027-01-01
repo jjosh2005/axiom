@@ -763,6 +763,7 @@ priv fn verify_function_configured(
     timeout_ms: u64,
     force_unknown: bool,
 ) -> FunctionVerifyResult needs { std.sys.Env, std.sys.Process } fails { AxiomError } {
+    validate_vir_fn(fn_ir, all_specs)?
     let vir_specs: Map<str, VirSpec> = Map.new<str, VirSpec>()
     let stds = stdlib_specs()
     for name in stds.keys_view() {

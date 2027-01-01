@@ -23,14 +23,14 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 CORPUS_PATH = REPO_ROOT / "conformance" / "corpus.json"
 sys.path.insert(0, str(REPO_ROOT / "prototype-py" / "src"))
 
-from axiom.governance import (
+from axiom.governance import (  # noqa: E402
     AuthorizedKey,
     KeyRegistry,
     registry_canonical_hash,
     sign_approval_entry,
 )
-from axiom.parser import parse_impl, parse_spec
-from axiom.sis import (
+from axiom.parser import parse_impl, parse_spec  # noqa: E402
+from axiom.sis import (  # noqa: E402
     ConsistencyStatus,
     approve_spec_file,
     check_refinement,
@@ -39,12 +39,12 @@ from axiom.sis import (
     impl_canonical_hash,
     spec_merkle_hash,
 )
-from axiom.vir import lower_to_vir
-from axiom.vir_interp import eval_vir_function
+from axiom.vir import lower_to_vir  # noqa: E402
+from axiom.vir_interp import eval_vir_function  # noqa: E402
 
 
 def _run_blood(blood_bin: str, args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+    return subprocess.run(  # noqa: S603
         [blood_bin, "axiom", *args],
         cwd=str(cwd),
         capture_output=True,
@@ -57,7 +57,7 @@ def _run_blood(blood_bin: str, args: list[str], cwd: Path) -> subprocess.Complet
 def _run_py_stage(args: list[str], cwd: Path) -> dict[str, Any]:
     env = dict(os.environ)
     env["PYTHONPATH"] = str(REPO_ROOT / "prototype-py" / "src")
-    res = subprocess.run(
+    res = subprocess.run(  # noqa: S603
         [sys.executable, "-m", "axiom", "stage", *args],
         cwd=str(cwd),
         env=env,
@@ -430,7 +430,7 @@ def run_parity_suite(blood_bin: str) -> int:
         if app_tv.returncode != 0 or bld_tv.returncode != 0 or not tv_exe.exists():
             failures.append(f"[translation-validation/build] failed: {bld_tv.stdout} {bld_tv.stderr}")
         else:
-            run_tv = subprocess.run([str(tv_exe)], capture_output=True, text=True, timeout=30, check=False)
+            run_tv = subprocess.run([str(tv_exe)], capture_output=True, text=True, timeout=30, check=False)  # noqa: S603
             if run_tv.returncode == 0 and run_tv.stdout.strip() == str(vir_expected):
                 passed += 1
             else:

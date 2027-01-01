@@ -62,6 +62,7 @@ from .vir import (
     VirStmt,
     VirVar,
     lower_spec_to_vir,
+    validate_vir_fn,
 )
 
 
@@ -682,6 +683,7 @@ def verify_function(
     force_unknown: bool = False,
 ) -> FunctionVerifyResult:
     """Generates VCs directly from Typed VIR (`SymbolId`-keyed) and verifies them with Z3."""
+    validate_vir_fn(fn_ir, all_specs)
     vir_specs: dict[str, VirSpec] = {name: lower_spec_to_vir(sp) for name, sp in all_specs.items()}
 
     # Disjoint SMT symbols (`ax_sym_<id>`) keyed by SymbolId; separate map for counterexample display.

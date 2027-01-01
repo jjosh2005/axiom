@@ -109,6 +109,7 @@ pub fn emit_blood_program(
     vir_fns: Vec<VerifiedFnIR>,
     entry_fn: str,
 ) -> str fails { AxiomError } {
+    validate_vir_program(vir_fns)?
     let entry_ret: Option<str> = Option.None
     for f in vir_fns {
         if f.name == entry_fn {

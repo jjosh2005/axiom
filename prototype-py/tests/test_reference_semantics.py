@@ -31,7 +31,23 @@ from axiom.semantics import (
     eval_function,
 )
 from axiom.vcgen import VerifyStatus, verify_function
-from axiom.vir import TypeCheckError, VerifiedFnIR, check_spec_file, lower_to_vir
+from axiom.vir import (
+    RESULT_SYM_ID,
+    TypeCheckError,
+    VerifiedFnIR,
+    VirBind,
+    VirBranch,
+    VirCall,
+    VirConstBool,
+    VirConstI64,
+    VirReturn,
+    VirSelect,
+    VirSymbol,
+    VirVar,
+    check_spec_file,
+    lower_to_vir,
+    validate_vir_fn,
+)
 from axiom.vir_interp import (
     check_vir_postconditions,
     check_vir_preconditions,
@@ -311,6 +327,97 @@ class TestSourceToVCSoundnessAudit(unittest.TestCase):
         vir_map = {f.name: f for f in vir}
         self.assertEqual(verify_function(vir_map["f"], specs).status, VerifyStatus.VERIFIED)
         self.assertEqual(eval_vir_function(vir_map["f"], [41, 0], vir_map), 42)
+
+    def test_08_validate_vir_rejects_corrupted_ir_fail_closed(self) -> None:
+        """Directly injecting invalid/corrupted VerifiedFnIR MUST be rejected before VC generation."""
+        sf = parse_spec("spec fn f(x: i64) -> i64 ensures { result == x }")
+        specs = check_spec_file(sf)
+        p_x = VirSymbol(id=1, source_name="x", type_name="i64")
+        loc_y = VirSymbol(id=2, source_name="y", type_name="i64")
+
+        def make_ir(**overrides: object) -> VerifiedFnIR:
+            base: dict[str, object] = {
+                "name": "f",
+                "params": (p_x,),
+                "symbols": (p_x,),
+                "ret_type": "i64",
+                "spec_effects": (),
+                "impl_effects": (),
+                "modifies": (),
+                "requires": (),
+                "ensures": (),
+                "impl_requires": (),
+                "body": (VirReturn(VirVar(sym_id=1, type_name="i64")),),
+            }
+            base.update(overrides)
+            return VerifiedFnIR(**base)  # type: ignore[arg-type]
+
+        # Sanity: well-formed IR passes
+        validate_vir_fn(make_ir(), specs)
+
+        corrupted_cases: list[tuple[str, VerifiedFnIR]] = [
+            # 1. VirVar claims bool for an i64 SymbolId
+            ("var_type_mismatch", make_ir(body=(VirReturn(VirVar(sym_id=1, type_name="bool")),))),
+            # 2. Out-of-scope SymbolId referenced in body
+            ("out_of_scope_sym", make_ir(body=(VirReturn(VirVar(sym_id=99, type_name="i64")),))),
+            # 3. Reserved RESULT_SYM_ID (0) used in function body
+            ("result_sym_in_body", make_ir(body=(VirReturn(VirVar(sym_id=RESULT_SYM_ID, type_name="i64")),))),
+            # 4. Duplicate SymbolId in fn.symbols
+            ("duplicate_sym_id", make_ir(symbols=(p_x, VirSymbol(id=1, source_name="dup", type_name="i64")))),
+            # 5. Branch-scoped VirBind leaked after VirBranch
+            (
+                "branch_scope_leak",
+                make_ir(
+                    symbols=(p_x, loc_y),
+                    body=(
+                        VirBranch(
+                            cond=VirConstBool(True),
+                            then_body=(VirBind(sym_id=2, type_name="i64", value=VirConstI64(7)),),
+                            else_body=(),
+                        ),
+                        VirReturn(VirVar(sym_id=2, type_name="i64")),
+                    ),
+                ),
+            ),
+            # 6. Duplicate VirBind reusing parameter SymbolId
+            (
+                "duplicate_bind_param_id",
+                make_ir(
+                    body=(
+                        VirBind(sym_id=1, type_name="i64", value=VirConstI64(0)),
+                        VirReturn(VirVar(sym_id=1, type_name="i64")),
+                    )
+                ),
+            ),
+            # 7. VirReturn type does not match fn.ret_type
+            ("wrong_return_type", make_ir(body=(VirReturn(VirConstBool(True)),))),
+            # 8. Missing return path
+            (
+                "missing_return",
+                make_ir(
+                    body=(
+                        VirBranch(
+                            cond=VirConstBool(True),
+                            then_body=(VirReturn(VirConstI64(1)),),
+                            else_body=(),
+                        ),
+                    )
+                ),
+            ),
+            # 9. VirSelect with mismatched arm types
+            (
+                "select_arm_mismatch",
+                make_ir(body=(VirReturn(VirSelect(VirConstBool(True), VirConstI64(1), VirConstBool(False), "i64")),)),
+            ),
+            # 10. VirCall with wrong arity
+            ("call_wrong_arity", make_ir(body=(VirReturn(VirCall("f", (), "i64")),))),
+        ]
+        for label, bad_ir in corrupted_cases:
+            with self.subTest(case=label):
+                with self.assertRaises(TypeCheckError):
+                    validate_vir_fn(bad_ir, specs)
+                with self.assertRaises(TypeCheckError):
+                    verify_function(bad_ir, specs)
 
 
 if __name__ == "__main__":

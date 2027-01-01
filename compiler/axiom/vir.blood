@@ -491,7 +491,443 @@ pub fn lower_to_vir(spec_file: SpecFile, impl_file: ImplFile) -> Vec<VerifiedFnI
     }
 
     check_call_graph_soundness(out, stds)?
+    for fn_ir in out {
+        validate_vir_fn(fn_ir, specs)?
+    }
     out
+}
+
+@derive(Copy)
+priv enum VirExprContext {
+    Contract
+    Body
+}
+
+priv fn build_sigs_from_specs(specs: Map<str, FnSpec>) -> Map<str, FnSig> {
+    let sigs: Map<str, FnSig> = Map.new<str, FnSig>()
+    let stds = stdlib_specs()
+    for sname in stds.keys_view() {
+        if stds.lookup(sname) is Option.Some(sf) {
+            let ptypes: Vec<str> = []
+            for p in sf.params { ptypes.push(p.type_name.clone()) }
+            let effs: Set<str> = Set.new<str>()
+            for e in sf.effects { let _ = effs.insert(e.clone()) }
+            sigs.insert(sf.name.clone(), FnSig { param_types: ptypes, ret_type: sf.ret_type.clone(), effects: effs })
+        }
+    }
+    for sname in specs.keys_view() {
+        if specs.lookup(sname) is Option.Some(sf) {
+            let ptypes: Vec<str> = []
+            for p in sf.params { ptypes.push(p.type_name.clone()) }
+            let effs: Set<str> = Set.new<str>()
+            for e in sf.effects { let _ = effs.insert(e.clone()) }
+            sigs.insert(sf.name.clone(), FnSig { param_types: ptypes, ret_type: sf.ret_type.clone(), effects: effs })
+        }
+    }
+    sigs
+}
+
+priv fn build_sigs_from_vir(vir_fns: Vec<VerifiedFnIR>) -> Map<str, FnSig> {
+    let sigs: Map<str, FnSig> = Map.new<str, FnSig>()
+    let stds = stdlib_specs()
+    for sname in stds.keys_view() {
+        if stds.lookup(sname) is Option.Some(sf) {
+            let ptypes: Vec<str> = []
+            for p in sf.params { ptypes.push(p.type_name.clone()) }
+            let effs: Set<str> = Set.new<str>()
+            for e in sf.effects { let _ = effs.insert(e.clone()) }
+            sigs.insert(sf.name.clone(), FnSig { param_types: ptypes, ret_type: sf.ret_type.clone(), effects: effs })
+        }
+    }
+    for f in vir_fns {
+        let ptypes: Vec<str> = []
+        for p in f.params { ptypes.push(p.type_name.clone()) }
+        let effs: Set<str> = Set.new<str>()
+        for e in f.spec_effects { let _ = effs.insert(e.clone()) }
+        sigs.insert(f.name.clone(), FnSig { param_types: ptypes, ret_type: f.ret_type.clone(), effects: effs })
+    }
+    sigs
+}
+
+priv fn validate_vir_expr(
+    expr: VirExpr,
+    scope: Map<u64, str>,
+    sigs: Map<str, FnSig>,
+    allowed_effects: Set<str>,
+    ctx: VirExprContext,
+    fn_name: str,
+) -> str fails { AxiomError } {
+    match expr {
+        VirExpr.ConstI64 { .. } => "i64"
+        VirExpr.ConstBool { .. } => "bool"
+        VirExpr.Var { sym_id, type_name } => {
+            if !is_valid_type(type_name) {
+                fail AxiomError.TypeCheck {
+                    msg: "VIR invariant violation in '$fn_name': VirVar sym_id=$sym_id has invalid type '$type_name'"
+                }
+            }
+            match scope.lookup(sym_id) {
+                Option.None => fail AxiomError.TypeCheck {
+                    msg: "VIR invariant violation in '$fn_name': VirVar references out-of-scope sym_id=$sym_id"
+                }
+                Option.Some(expected_ty) => {
+                    if type_name != expected_ty {
+                        fail AxiomError.TypeCheck {
+                            msg: "VIR invariant violation in '$fn_name': VirVar sym_id=$sym_id claims '$type_name' but symbol is '$expected_ty'"
+                        }
+                    }
+                    expected_ty
+                }
+            }
+        }
+        VirExpr.CheckedNeg { operand } => {
+            let ot = validate_vir_expr(operand, scope, sigs, allowed_effects, ctx, fn_name)?
+            if ot != "i64" {
+                fail AxiomError.TypeCheck {
+                    msg: "VIR invariant violation in '$fn_name': CheckedNeg expects i64, got $ot"
+                }
+            }
+            "i64"
+        }
+        VirExpr.BoolNot { operand } => {
+            let ot = validate_vir_expr(operand, scope, sigs, allowed_effects, ctx, fn_name)?
+            if ot != "bool" {
+                fail AxiomError.TypeCheck {
+                    msg: "VIR invariant violation in '$fn_name': BoolNot expects bool, got $ot"
+                }
+            }
+            "bool"
+        }
+        VirExpr.CheckedAdd { left, right }
+        | VirExpr.CheckedSub { left, right }
+        | VirExpr.CheckedMul { left, right }
+        | VirExpr.CheckedTruncDiv { left, right }
+        | VirExpr.CheckedTruncMod { left, right } => {
+            let lt = validate_vir_expr(left, scope, sigs, allowed_effects, ctx, fn_name)?
+            let rt = validate_vir_expr(right, scope, sigs, allowed_effects, ctx, fn_name)?
+            if lt != "i64" || rt != "i64" {
+                fail AxiomError.TypeCheck {
+                    msg: "VIR invariant violation in '$fn_name': arithmetic op expects (i64, i64), got ($lt, $rt)"
+                }
+            }
+            "i64"
+        }
+        VirExpr.Lt { left, right }
+        | VirExpr.Le { left, right }
+        | VirExpr.Gt { left, right }
+        | VirExpr.Ge { left, right } => {
+            let lt = validate_vir_expr(left, scope, sigs, allowed_effects, ctx, fn_name)?
+            let rt = validate_vir_expr(right, scope, sigs, allowed_effects, ctx, fn_name)?
+            if lt != "i64" || rt != "i64" {
+                fail AxiomError.TypeCheck {
+                    msg: "VIR invariant violation in '$fn_name': comparison op expects (i64, i64), got ($lt, $rt)"
+                }
+            }
+            "bool"
+        }
+        VirExpr.Eq { left, right } | VirExpr.Ne { left, right } => {
+            let lt = validate_vir_expr(left, scope, sigs, allowed_effects, ctx, fn_name)?
+            let rt = validate_vir_expr(right, scope, sigs, allowed_effects, ctx, fn_name)?
+            if lt != rt {
+                fail AxiomError.TypeCheck {
+                    msg: "VIR invariant violation in '$fn_name': equality operand type mismatch ($lt vs $rt)"
+                }
+            }
+            "bool"
+        }
+        VirExpr.ShortAnd { left, right }
+        | VirExpr.ShortOr { left, right }
+        | VirExpr.Implies { left, right } => {
+            let lt = validate_vir_expr(left, scope, sigs, allowed_effects, ctx, fn_name)?
+            let rt = validate_vir_expr(right, scope, sigs, allowed_effects, ctx, fn_name)?
+            if lt != "bool" || rt != "bool" {
+                fail AxiomError.TypeCheck {
+                    msg: "VIR invariant violation in '$fn_name': logical op expects (bool, bool), got ($lt, $rt)"
+                }
+            }
+            "bool"
+        }
+        VirExpr.Select { cond, then_expr, else_expr, type_name } => {
+            if !is_valid_type(type_name) {
+                fail AxiomError.TypeCheck {
+                    msg: "VIR invariant violation in '$fn_name': Select has invalid type '$type_name'"
+                }
+            }
+            let ct = validate_vir_expr(cond, scope, sigs, allowed_effects, ctx, fn_name)?
+            if ct != "bool" {
+                fail AxiomError.TypeCheck {
+                    msg: "VIR invariant violation in '$fn_name': Select condition must be bool, got $ct"
+                }
+            }
+            let tt = validate_vir_expr(then_expr, scope, sigs, allowed_effects, ctx, fn_name)?
+            let et = validate_vir_expr(else_expr, scope, sigs, allowed_effects, ctx, fn_name)?
+            if tt != type_name || et != type_name {
+                fail AxiomError.TypeCheck {
+                    msg: "VIR invariant violation in '$fn_name': Select claims $type_name, got arms ($tt, $et)"
+                }
+            }
+            type_name.clone()
+        }
+        VirExpr.Call { callee, args, ret_type } => {
+            if ctx is VirExprContext.Contract {
+                fail AxiomError.TypeCheck {
+                    msg: "VIR invariant violation in '$fn_name': Call to '$callee' forbidden in contract"
+                }
+            }
+            if !is_valid_type(ret_type) {
+                fail AxiomError.TypeCheck {
+                    msg: "VIR invariant violation in '$fn_name': Call '$callee' has invalid ret_type '$ret_type'"
+                }
+            }
+            let sig = match sigs.lookup(callee) {
+                Option.Some(s) => s
+                Option.None => fail AxiomError.TypeCheck {
+                    msg: "VIR invariant violation in '$fn_name': Call references unknown callee '$callee'"
+                }
+            }
+            if args.len() != sig.param_types.len() {
+                fail AxiomError.TypeCheck {
+                    msg: "VIR invariant violation in '$fn_name': Call '$callee' expects ${sig.param_types.len()} args, got ${args.len()}"
+                }
+            }
+            for i in 0..args.len() {
+                let act = validate_vir_expr(args[i].clone(), scope, sigs, allowed_effects, ctx, fn_name)?
+                let exp = sig.param_types[i].clone()
+                if act != exp {
+                    fail AxiomError.TypeCheck {
+                        msg: "VIR invariant violation in '$fn_name': Call '$callee' arg $i expects $exp, got $act"
+                    }
+                }
+            }
+            if ret_type != sig.ret_type {
+                fail AxiomError.TypeCheck {
+                    msg: "VIR invariant violation in '$fn_name': Call '$callee' claims ret_type $ret_type, callee returns ${sig.ret_type}"
+                }
+            }
+            for eff in sig.effects.items_view() {
+                if !allowed_effects.contains(eff) {
+                    fail AxiomError.TypeCheck {
+                        msg: "VIR invariant violation in '$fn_name': Call '$callee' requires undeclared effect '$eff'"
+                    }
+                }
+            }
+            ret_type.clone()
+        }
+    }
+}
+
+priv fn validate_vir_stmts(
+    stmts: Vec<VirStmt>,
+    scope: Map<u64, str>,
+    declared_syms: Map<u64, str>,
+    mut bound_ids: Set<u64>,
+    fn_ir: VerifiedFnIR,
+    sigs: Map<str, FnSig>,
+    allowed_effects: Set<str>,
+) -> bool fails { AxiomError } {
+    let local_scope = scope.clone()
+    let returns_all = false
+    for stmt in stmts {
+        match stmt {
+            VirStmt.Bind { sym_id, type_name, value } => {
+                if sym_id == RESULT_SYM_ID {
+                    fail AxiomError.TypeCheck {
+                        msg: "VIR invariant violation in '${fn_ir.name}': Bind uses reserved sym_id=0"
+                    }
+                }
+                if !is_valid_type(type_name) {
+                    fail AxiomError.TypeCheck {
+                        msg: "VIR invariant violation in '${fn_ir.name}': Bind sym_id=$sym_id has invalid type '$type_name'"
+                    }
+                }
+                match declared_syms.lookup(sym_id) {
+                    Option.None => fail AxiomError.TypeCheck {
+                        msg: "VIR invariant violation in '${fn_ir.name}': Bind sym_id=$sym_id not declared in fn.symbols"
+                    }
+                    Option.Some(decl_ty) => {
+                        if decl_ty != type_name {
+                            fail AxiomError.TypeCheck {
+                                msg: "VIR invariant violation in '${fn_ir.name}': Bind sym_id=$sym_id type '$type_name' mismatches symbol table '$decl_ty'"
+                            }
+                        }
+                    }
+                }
+                if bound_ids.contains(sym_id) {
+                    fail AxiomError.TypeCheck {
+                        msg: "VIR invariant violation in '${fn_ir.name}': duplicate binding for sym_id=$sym_id"
+                    }
+                }
+                let vt = validate_vir_expr(value, local_scope, sigs, allowed_effects, VirExprContext.Body, fn_ir.name)?
+                if vt != type_name {
+                    fail AxiomError.TypeCheck {
+                        msg: "VIR invariant violation in '${fn_ir.name}': Bind sym_id=$sym_id declared $type_name, got $vt"
+                    }
+                }
+                let _ = bound_ids.insert(sym_id)
+                local_scope.insert(sym_id, type_name.clone())
+            }
+            VirStmt.Discard { value } => {
+                let _ = validate_vir_expr(value, local_scope, sigs, allowed_effects, VirExprContext.Body, fn_ir.name)?
+            }
+            VirStmt.Branch { cond, then_body, else_body } => {
+                let ct = validate_vir_expr(cond, local_scope, sigs, allowed_effects, VirExprContext.Body, fn_ir.name)?
+                if ct != "bool" {
+                    fail AxiomError.TypeCheck {
+                        msg: "VIR invariant violation in '${fn_ir.name}': Branch condition must be bool, got $ct"
+                    }
+                }
+                let tr = validate_vir_stmts(then_body, local_scope, declared_syms, mut bound_ids, fn_ir, sigs, allowed_effects)?
+                let er = if else_body.len() > 0 {
+                    validate_vir_stmts(else_body, local_scope, declared_syms, mut bound_ids, fn_ir, sigs, allowed_effects)?
+                } else {
+                    false
+                }
+                if tr && er { returns_all = true }
+            }
+            VirStmt.Return { value } => {
+                let rt = validate_vir_expr(value, local_scope, sigs, allowed_effects, VirExprContext.Body, fn_ir.name)?
+                if rt != fn_ir.ret_type {
+                    fail AxiomError.TypeCheck {
+                        msg: "VIR invariant violation in '${fn_ir.name}': Return expects ${fn_ir.ret_type}, got $rt"
+                    }
+                }
+                returns_all = true
+            }
+        }
+    }
+    returns_all
+}
+
+priv fn validate_vir_fn_with_sigs(fn_ir: VerifiedFnIR, sigs: Map<str, FnSig>) fails { AxiomError } {
+    if !is_valid_type(fn_ir.ret_type) {
+        fail AxiomError.TypeCheck {
+            msg: "VIR invariant violation in '${fn_ir.name}': invalid return type '${fn_ir.ret_type}'"
+        }
+    }
+    let spec_effs: Set<str> = Set.new<str>()
+    for e in fn_ir.spec_effects { let _ = spec_effs.insert(e.clone()) }
+    let impl_effs: Set<str> = Set.new<str>()
+    for e in fn_ir.impl_effects {
+        let _ = impl_effs.insert(e.clone())
+        if !spec_effs.contains(e) {
+            fail AxiomError.TypeCheck {
+                msg: "VIR invariant violation in '${fn_ir.name}': impl effect '$e' not declared in spec_effects"
+            }
+        }
+    }
+
+    let declared_syms: Map<u64, str> = Map.new<u64, str>()
+    for sym in fn_ir.symbols {
+        if sym.id == RESULT_SYM_ID {
+            fail AxiomError.TypeCheck {
+                msg: "VIR invariant violation in '${fn_ir.name}': symbol '${sym.source_name}' uses reserved sym_id=0"
+            }
+        }
+        if !is_valid_type(sym.type_name) {
+            fail AxiomError.TypeCheck {
+                msg: "VIR invariant violation in '${fn_ir.name}': symbol sym_id=${sym.id} has invalid type '${sym.type_name}'"
+            }
+        }
+        if declared_syms.contains(sym.id) {
+            fail AxiomError.TypeCheck {
+                msg: "VIR invariant violation in '${fn_ir.name}': duplicate symbol sym_id=${sym.id}"
+            }
+        }
+        declared_syms.insert(sym.id, sym.type_name.clone())
+    }
+
+    let param_scope: Map<u64, str> = Map.new<u64, str>()
+    let bound_ids: Set<u64> = Set.new<u64>()
+    for p in fn_ir.params {
+        if p.id == RESULT_SYM_ID {
+            fail AxiomError.TypeCheck {
+                msg: "VIR invariant violation in '${fn_ir.name}': param '${p.source_name}' uses reserved sym_id=0"
+            }
+        }
+        if param_scope.contains(p.id) {
+            fail AxiomError.TypeCheck {
+                msg: "VIR invariant violation in '${fn_ir.name}': duplicate param sym_id=${p.id}"
+            }
+        }
+        match declared_syms.lookup(p.id) {
+            Option.None => fail AxiomError.TypeCheck {
+                msg: "VIR invariant violation in '${fn_ir.name}': param sym_id=${p.id} missing from fn.symbols"
+            }
+            Option.Some(decl_ty) => {
+                if decl_ty != p.type_name {
+                    fail AxiomError.TypeCheck {
+                        msg: "VIR invariant violation in '${fn_ir.name}': param sym_id=${p.id} type '${p.type_name}' mismatches symbol table '$decl_ty'"
+                    }
+                }
+            }
+        }
+        param_scope.insert(p.id, p.type_name.clone())
+        let _ = bound_ids.insert(p.id)
+    }
+
+    for mod_id in fn_ir.modifies {
+        if !param_scope.contains(mod_id) {
+            fail AxiomError.TypeCheck {
+                msg: "VIR invariant violation in '${fn_ir.name}': modifies references non-param sym_id=$mod_id"
+            }
+        }
+    }
+
+    let empty_effs: Set<str> = Set.new<str>()
+    for r in fn_ir.preconds {
+        let rt = validate_vir_expr(r, param_scope, sigs, empty_effs, VirExprContext.Contract, fn_ir.name)?
+        if rt != "bool" {
+            fail AxiomError.TypeCheck {
+                msg: "VIR invariant violation in '${fn_ir.name}': requires clause must be bool, got $rt"
+            }
+        }
+    }
+    for r in fn_ir.impl_preconds {
+        let rt = validate_vir_expr(r, param_scope, sigs, empty_effs, VirExprContext.Contract, fn_ir.name)?
+        if rt != "bool" {
+            fail AxiomError.TypeCheck {
+                msg: "VIR invariant violation in '${fn_ir.name}': impl_requires clause must be bool, got $rt"
+            }
+        }
+    }
+
+    let ens_scope = param_scope.clone()
+    ens_scope.insert(RESULT_SYM_ID, fn_ir.ret_type.clone())
+    for e in fn_ir.postconds {
+        let et = validate_vir_expr(e, ens_scope, sigs, empty_effs, VirExprContext.Contract, fn_ir.name)?
+        if et != "bool" {
+            fail AxiomError.TypeCheck {
+                msg: "VIR invariant violation in '${fn_ir.name}': ensures clause must be bool, got $et"
+            }
+        }
+    }
+
+    let ok_ret = validate_vir_stmts(fn_ir.body, param_scope, declared_syms, mut bound_ids, fn_ir, sigs, impl_effs)?
+    if !ok_ret {
+        fail AxiomError.TypeCheck {
+            msg: "VIR invariant violation in '${fn_ir.name}': body does not return on all control-flow paths"
+        }
+    }
+}
+
+/// Fail-closed structural, typing, and scoping invariant validator for a single `VerifiedFnIR`.
+pub fn validate_vir_fn(fn_ir: VerifiedFnIR, specs: Map<str, FnSpec>) fails { AxiomError } {
+    let sigs = build_sigs_from_specs(specs)
+    validate_vir_fn_with_sigs(fn_ir, sigs)?
+}
+
+/// Fail-closed invariant validator for a complete program of `VerifiedFnIR` functions (used by codegen).
+pub fn validate_vir_program(vir_fns: Vec<VerifiedFnIR>) fails { AxiomError } {
+    let seen: Set<str> = Set.new<str>()
+    let sigs = build_sigs_from_vir(vir_fns)
+    for fn_ir in vir_fns {
+        if seen.contains(fn_ir.name) {
+            fail AxiomError.TypeCheck { msg: "VIR invariant violation: duplicate function '${fn_ir.name}'" }
+        }
+        let _ = seen.insert(fn_ir.name.clone())
+        validate_vir_fn_with_sigs(fn_ir, sigs)?
+    }
+    check_call_graph_soundness(vir_fns, stdlib_specs())?
 }
 
 priv fn collect_vir_expr_callees(expr: VirExpr, mut out: Vec<str>) {
